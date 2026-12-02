@@ -29,15 +29,16 @@ impl AppState {
     pub fn build(config_dir: PathBuf, workspace_dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&config_dir)?;
 
-        let (vault, vault_backend): (Arc<dyn SecretVault>, &'static str) = match native_vault() {
-            Ok(v) => (v, "keychain"),
-            Err(e) => {
-                tracing::warn!(
-                    "OS keychain unavailable ({e}); secrets will NOT persist across restarts"
-                );
-                (Arc::new(MemoryVault::new()), "memory")
-            }
-        };
+        let (vault, vault_backend): (Arc<dyn SecretVault>, &'static str) =
+            match native_vault(&config_dir) {
+                Ok((v, backend)) => (v, backend.as_str()),
+                Err(e) => {
+                    tracing::warn!(
+                        "OS keychain unavailable ({e}); secrets will NOT persist across restarts"
+                    );
+                    (Arc::new(MemoryVault::new()), "memory")
+                }
+            };
 
         let profiles: Arc<dyn ProfileStore> = Arc::new(JsonProfileStore::new(config_dir.clone())?);
         let aws = AwsService::new();
