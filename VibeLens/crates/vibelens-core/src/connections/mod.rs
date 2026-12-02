@@ -1062,6 +1062,10 @@ impl ConnectionManager {
         })?;
         // The stored profile may have been edited by hand; the rules a save applies run again.
         crate::cleartext::check_profile(profile)?;
+        if opts.auth.is_direct() {
+            // Signed in with Microsoft Entra, straight to the endpoint: no AWS identity involved.
+            return RedshiftEngine::new_direct(opts, crate::redshift::url_opener()?);
+        }
         let aws = self
             .iceberg_deps
             .get()

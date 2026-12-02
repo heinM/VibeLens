@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { newProfile, newRedshiftOptions, usesHostPort } from "../../../lib/defaults";
 import type { ConnectionProfile, RedshiftOptions } from "../../../ipc/types";
 import { cleanProfile, icebergSecretArgs, initialDraft, secretArgs, switchEngine, testPasswordArg } from "../draft";
-import { authAllowed, blankRedshiftAuth, blankTarget, clusterIdError, databaseError, dbUserError, isRedshiftDatabaseName, normalizeRedshift, requestedDatabaseError, redshiftSummary, validateRedshift, workgroupError } from "../redshiftForm";
+import { authAllowed, blankRedshiftAuth, blankTarget, cleanRedshift, clusterIdError, databaseError, dbUserError, isRedshiftDatabaseName, normalizeRedshift, parseEndpoint, redshiftAuthLabel, redshiftPlaceName, requestedDatabaseError, redshiftSummary, validateRedshift, workgroupError } from "../redshiftForm";
 import { errorCountBySection, firstErrorSection, sectionOf, validateProfile } from "../validation";
 
 const aws = { identity: { kind: "profile", profileName: "dev" } as const, region: "eu-west-1" };
@@ -140,5 +140,52 @@ describe("parity with Rust's Redshift checks", () => {
     expect(requestedDatabaseError(null)).toBeNull();
     expect(requestedDatabaseError("dev")).toBeNull();
     expect(requestedDatabaseError("my-db")).toMatch(/ASCII letters/);
+  });
+});
+
+describe("Redshift direct connection with Microsoft Entra sign-in", () => {
+  const entra = { kind: "entraBrowser" as const, host: "wh-1.abc123.eu-west-1.redshift.amazonaws.com", port: 5439, tenantId: "11111111-2222-3333-4444-555555555555", clientId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", scope: "api://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/jdbc_login", listenPort: 7890 };
+  // What the form saves: the Data API target and the AWS identity stay blank.
+  const direct = (over: Partial<typeof entra> = {}, database = "sales"): RedshiftOptions => ({ ...newRedshiftOptions(), database, auth: { ...entra, ...over } });
+
+  it("starts with the JDBC driver's defaults and needs no cluster identifier, region or AWS identity", () => {
+    expect(blankRedshiftAuth("entraBrowser", { kind: "iamIdentity" })).toEqual({ kind: "entraBrowser", host: "", port: 5439, tenantId: "", clientId: "", scope: "", listenPort: 7890 });
+    expect(validateRedshift(direct())).toEqual({});
+    expect(validateProfile({ ...newProfile("redshift"), name: "warehouse", redshift: direct() }, [])).toEqual({});
+    expect(normalizeRedshift(direct())).toEqual(direct());
+  });
+  it("reports each field of its own, and the database", () => {
+    expect(Object.keys(validateRedshift(direct({ host: "", tenantId: "", clientId: "", scope: "", port: 0, listenPort: 80 }, ""))).sort()).toEqual(["rs.clientId", "rs.database", "rs.host", "rs.listenPort", "rs.port", "rs.scope", "rs.tenantId"]);
+    for (const host of ["localhost", "10.0.0.1", "https://x.redshift.amazonaws.com", "x.redshift.amazonaws.com:5439", "x.redshift.amazonaws.com/dev", "-x.example.com"]) expect(validateRedshift(direct({ host }))["rs.host"], host).toBeTruthy();
+    for (const tenantId of ["a/b", "a b", "x?y=1", ".x"]) expect(validateRedshift(direct({ tenantId }))["rs.tenantId"], tenantId).toBeTruthy();
+    expect(validateRedshift(direct({ tenantId: "contoso.onmicrosoft.com" }))).toEqual({});
+    for (const scope of ["a  b", 'a"b', "a\nb"]) expect(validateRedshift(direct({ scope }))["rs.scope"], scope).toBeTruthy();
+    expect(validateRedshift(direct({ clientId: "id&x=1" }))["rs.clientId"]).toBeTruthy();
+  });
+  it("takes a PGProxy in front of Redshift: any DNS name, an optional health URL, cleaned on save", () => {
+    const px = (healthUrl: string | null) => direct({ host: "pgproxy.data.internal", pgproxy: { tokenLogin: true, healthUrl, caCertPath: " /etc/ca.pem " } } as Partial<typeof entra>);
+    expect(validateRedshift(px(null))).toEqual({});
+    expect(validateRedshift(px("http://pgproxy.data.internal:8080"))).toEqual({});
+    for (const bad of ["pgproxy:8080", "ftp://pgproxy", "http://u:p@pgproxy:8080"]) expect(validateRedshift(px(bad))["rs.pgproxy.healthUrl"], bad).toBeTruthy();
+    const cleaned = cleanRedshift(px("  "));
+    expect(cleaned.auth.kind === "entraBrowser" && cleaned.auth.pgproxy).toEqual({ tokenLogin: true, healthUrl: null, caCertPath: "/etc/ca.pem" });
+    const none = cleanRedshift(direct({ pgproxy: null } as Partial<typeof entra>));
+    expect("pgproxy" in none.auth).toBe(false);
+  });
+  it("reads a pasted JDBC URL into host, port and database", () => {
+    expect(parseEndpoint("jdbc:redshift://wh-1.abc123.eu-west-1.redshift.amazonaws.com:5439/sales")).toEqual({ host: "wh-1.abc123.eu-west-1.redshift.amazonaws.com", port: 5439, database: "sales" });
+    expect(parseEndpoint("jdbc:redshift:iam://wh.example.com/dev?ssl=true")).toEqual({ host: "wh.example.com", database: "dev" });
+    expect(parseEndpoint("wh.example.com:5440/dev")).toEqual({ host: "wh.example.com", port: 5440, database: "dev" });
+    expect(parseEndpoint("wh.example.com:5439")).toEqual({ host: "wh.example.com", port: 5439 });
+    expect(parseEndpoint("wh.example.com")).toBeNull();
+    expect(parseEndpoint("wh.exam")).toBeNull();
+  });
+  it("is named after the endpoint's first label, and cleaning trims and lower-cases the host", () => {
+    expect(redshiftPlaceName(direct())).toBe("wh-1");
+    expect(redshiftSummary(direct())).toBe("Redshift · wh-1 · sales");
+    expect(redshiftSummary(direct({ host: "" }))).toBe("Redshift · no endpoint · sales");
+    expect(redshiftAuthLabel(direct().auth)).toBe("Microsoft Entra");
+    const c = cleanRedshift(direct({ host: "  WH-1.Example.com ", tenantId: " t ", clientId: " c ", scope: " s " }));
+    expect(c.auth).toMatchObject({ host: "wh-1.example.com", tenantId: "t", clientId: "c", scope: "s" });
   });
 });

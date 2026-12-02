@@ -32,7 +32,7 @@ export function GeneralSection({ profile, editing, patch, patchIceberg, err }: S
             { value: "valkey", title: "Valkey / Redis", description: "ElastiCache, MemoryDB and self-hosted.", icon: <Zap className="size-4" />, disabled: editing && profile.engine !== "valkey" },
             { value: "iceberg", title: "Apache Iceberg", description: "Lakehouse tables on S3, Glue, S3 Tables or a REST catalog.", icon: <IcebergGlyph />, disabled: editing && profile.engine !== "iceberg" },
             { value: "mysql", title: "MySQL", description: "MySQL 8, Aurora MySQL, RDS MySQL and self-hosted.", icon: <Server className="size-4" />, disabled: editing && profile.engine !== "mysql" },
-            { value: "redshift", title: "Amazon Redshift", description: "Provisioned or Serverless, signed in with IAM through the Data API.", icon: <Warehouse className="size-4" />, disabled: editing && profile.engine !== "redshift" },
+            { value: "redshift", title: "Amazon Redshift", description: "Provisioned or Serverless, through the Data API with IAM or directly with Microsoft Entra sign-in.", icon: <Warehouse className="size-4" />, disabled: editing && profile.engine !== "redshift" },
           ]}
         />
       </FormField>
