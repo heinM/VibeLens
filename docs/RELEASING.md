@@ -20,7 +20,7 @@ Builds are **unsigned until you add the signing secrets** (§5, §6). They work,
 | `develop` | Day-to-day work: features and fixes. Dependabot opens its pull requests here. | Feature branches and pull requests | None automatically |
 | `test` | What is being tried by hand: a build from here is what testers run. | Fast-forward from `develop` when a set of changes is ready to try | None automatically |
 | `release` | The release candidate. The version is bumped and the tag `vX.Y.Z` or `vX.Y.Z-N` is cut here. | Fast-forward from `test` | None automatically |
-| `main` | The deployed production version. Nothing is committed to it directly. | Pull request from `release` | **`ci.yml` runs on the pull request** |
+| `main` | The deployed production version. Nothing is committed to it directly. | Pull request from `release` | **`ci.yml` runs on the pull request**, and once more after the merge, which saves the build cache that later pull requests start from |
 
 - CI runs only on a pull request into `main`, to keep runner minutes down. Everywhere else, run the checks on your machine before promoting (README, "Development": `cargo fmt`, `cargo clippy`, `cargo test`, `npm run typecheck`, `npm test`), or start CI by hand for one branch: `gh workflow run ci.yml --ref develop`.
 - Promote with fast-forwards so the three working branches never diverge: `git push origin develop:test`, then `git push origin test:release`.
