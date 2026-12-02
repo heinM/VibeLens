@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn wraps_and_unwraps_a_key_through_the_secure_enclave() {
         if !biometrics_available() {
-            eprintln!("skipping (secure enclave): no Touch ID on this machine");
+            crate::test_services::skip("secure-enclave", "no Touch ID on this machine");
             return;
         }
         let guard = SecureEnclave {
@@ -246,7 +246,7 @@ mod tests {
     #[test]
     fn making_the_touch_id_key_does_not_need_the_user() {
         if !biometrics_available() {
-            eprintln!("skipping (secure enclave): no Touch ID on this machine");
+            crate::test_services::skip("secure-enclave", "no Touch ID on this machine");
             return;
         }
         let wrapped = SecureEnclave::default().wrap_new(&[1u8; 32]).unwrap();

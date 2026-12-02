@@ -56,6 +56,10 @@ pub const SERVICES: &[(&str, &str)] = &[
     ),
     ("s3", "an S3-compatible store, VG_TEST_S3_ENDPOINT"),
     (
+        "secure-enclave",
+        "a Mac with Touch ID set up, for the real Secure Enclave key",
+    ),
+    (
         "non-root",
         "a user that file permissions apply to (not root)",
     ),
