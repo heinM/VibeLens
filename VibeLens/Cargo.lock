@@ -1863,9 +1863,9 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "time",
  "version_check",
@@ -2166,9 +2166,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -9554,7 +9554,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -10264,7 +10264,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vibelens"
-version = "0.2.0-2"
+version = "0.2.0-3"
 dependencies = [
  "dirs",
  "secrecy",
@@ -10284,12 +10284,13 @@ dependencies = [
 
 [[package]]
 name = "vibelens-core"
-version = "0.2.0-2"
+version = "0.2.0-3"
 dependencies = [
  "apple-native-keyring-store",
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-lc-rs",
  "aws-sdk-athena",
  "aws-sdk-rds",
  "aws-sdk-redshiftdata",
@@ -10302,6 +10303,7 @@ dependencies = [
  "aws-smithy-runtime-api",
  "base64 0.23.1",
  "chrono",
+ "core-foundation",
  "datafusion",
  "deadpool",
  "dirs",
@@ -10318,6 +10320,7 @@ dependencies = [
  "keyring-core",
  "libc",
  "mysql_async",
+ "objc2",
  "quick-xml 0.42.0",
  "redis",
  "reqwest 0.12.28",
@@ -10326,6 +10329,8 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "secrecy",
+ "security-framework",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha1 0.11.0",
