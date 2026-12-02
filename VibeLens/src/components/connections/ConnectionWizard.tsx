@@ -14,7 +14,7 @@ import { isHostKeyFingerprint, withTrustedHostKey } from "./hostKey";
 import { catalogSummary, engineSummary, normalizeIceberg, storageSummary } from "./icebergForm";
 import type { ConfRow } from "./remoteEngineForm";
 import { mysqlPasswordError } from "./mysqlForm";
-import { normalizeRedshift, redshiftTargetName } from "./redshiftForm";
+import { normalizeRedshift, redshiftPlaceName } from "./redshiftForm";
 import { RedshiftSection } from "./sections/RedshiftSection";
 import { AdvancedSection } from "./sections/AdvancedSection";
 import { AiAccessSection } from "./sections/AiAccessSection";
@@ -294,7 +294,7 @@ function WizardForm({ existing, others }: { existing: ConnectionProfile | null; 
     catalog: ice ? catalogSummary(ice.catalog) : "",
     storage: ice ? storageSummary(ice.storage) : "",
     queryEngine: ice ? engineSummary(ice.queryEngine) : "",
-    warehouse: profile.redshift ? redshiftTargetName(profile.redshift.target) || (profile.redshift.target.kind === "serverless" ? "Serverless" : "Provisioned") : "",
+    warehouse: profile.redshift ? redshiftPlaceName(profile.redshift) || (profile.redshift.auth.kind === "entraBrowser" ? "Direct" : profile.redshift.target.kind === "serverless" ? "Serverless" : "Provisioned") : "",
     auth: { none: "None", password: "Password", rdsIam: "RDS IAM", secretsManager: "Secrets Manager", elastiCacheIam: "ElastiCache IAM", accessToken: "Access token" }[profile.auth.kind],
     network: profile.tunnel ? "SSH tunnel" : "Direct",
     tls: { verifyFull: "Verify full", require: "No verification", disable: "Off" }[profile.tls.mode],

@@ -13,7 +13,7 @@
 //! starts empty (with a `tracing::error!`), so a damaged file never blocks the app and never
 //! silently destroys the user's data.
 
-mod atomic;
+pub(crate) mod atomic;
 
 pub(crate) use atomic::atomic_write;
 

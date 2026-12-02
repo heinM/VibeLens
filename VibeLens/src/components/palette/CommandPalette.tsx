@@ -1,5 +1,6 @@
 // ⌘P "Go to anything" and ⌘⇧P "Commands" (or type ">" in the first). Mounted once in App.
 // The shortcut lives in hooks/useGlobalShortcuts; open state lives in paletteStore.
+import { openAccessTab } from "../access/runAccess";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -170,6 +171,7 @@ function useCommandItems(onAskClearHistory: () => void): PaletteItem[] {
         },
         refreshFiles: () => void qc.invalidateQueries({ queryKey: WS_FILES_KEY }),
         openErd: (t) => openErdTab(t.profileId, t.database, t.schema),
+        openAccess: (p) => openAccessTab(p.id, null),
         clearHistory: onAskClearHistory,
         newIcebergQuery: (p) => {
           useUIStore.getState().setActiveTarget(p.id, null);

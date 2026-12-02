@@ -112,6 +112,7 @@ VibeLens makes that path native, and adds an agent that does real work (inspecti
 ### 🟪 Amazon Redshift
 - **Provisioned clusters and Serverless workgroups**, through the **Redshift Data API** over HTTPS, signed with your AWS identity: no database password on the machine and no network path to the cluster.
 - Sign in as your IAM identity (default), as a named database user (provisioned), or with a Secrets Manager secret.
+- Or connect **directly to the endpoint with Microsoft Entra sign-in** in the browser, using the same tenant, client id and scope as the Redshift JDBC driver's Azure browser plugin. No AWS permission is used; the machine needs a network path to the endpoint. The same sign-in works **through PGProxy** in front of Redshift, whether the proxy passes Redshift's sign-in through or checks the token itself.
 - Navigator: databases → schemas → tables and views → columns. Results show Redshift's statement id; the approval card shows cluster or workgroup, database, region and database user.
 - Read-only is checked before a statement is submitted. Each statement commits on its own (the Data API has no multi-statement transactions), so `BEGIN`/`COMMIT`/`ROLLBACK` are refused.
 
@@ -140,6 +141,7 @@ On first run you pick a mode. Change it any time in Settings or the command pale
 ### 🛠️ Editor and data tools
 - **Explain visualiser:** plan tree, cost hot spots, row misestimates and other insights. "Explain with AI" redacts literal values unless the connection allows results.
 - **Table tab** (Postgres): server-side filter and sort; edit cells, insert and delete rows; review the generated SQL; apply in one transaction with row-count checks.
+- **Roles & access** (Postgres, MySQL, Redshift; right-click a connection or use the command palette): users, roles and groups, who is a member of what, and the privileges each holds. Create, edit, rename and drop them, set passwords, manage memberships, and grant or revoke privileges. Every change is shown as SQL first and goes through the production write guard; passwords are masked in the review and never stored.
 - **ER diagram** of a schema (⌘⇧E) with SVG export. **Query history** with secrets redacted; prod connections aren't recorded.
 - **Export** CSV / TSV / JSON / SQL / Markdown, with spreadsheet formula injection defused. Files are written owner-only.
 - **Command palette:** ⌘P go to anything, ⌘⇧P commands. Schema-aware autocomplete and hover.
@@ -217,7 +219,7 @@ agent › Written. Review it in the new tab; it batches the backfill in 10k-row 
 
 | Secret | Stored |
 |---|---|
-| Passwords, SSH keys' passphrases, LLM API keys, Trino / Livy passwords and tokens | macOS Keychain / Windows Credential Manager. MySQL passwords and engine secrets are bound to the endpoint they were saved for: editing the profile file does not redirect them. |
+| Passwords, SSH keys' passphrases, LLM API keys, Trino / Livy passwords and tokens | On a Mac with Touch ID: an encrypted file (`secrets.sealed` in the config directory) whose key a Secure Enclave key protects; Touch ID unlocks it once per launch. Otherwise macOS Keychain / Windows Credential Manager. MySQL passwords and engine secrets are bound to the endpoint they were saved for: editing the profile file does not redirect them. |
 | Secrets Manager values, IAM DB tokens | Process memory only (zeroized on drop), never sent to the UI |
 | SSO access token | `~/.aws/sso/cache/*.json`, **plaintext, exactly like the AWS CLI** |
 | Connection profiles | `profiles.json` in the app config dir. No secrets: passwords, tokens and keys are not part of a profile, and a save is refused if a header or a catalog URI carries one. |
@@ -403,9 +405,9 @@ results are limited to 100 MB per statement.
 |---|---|---|
 | Profiles and provider config | `~/Library/Application Support/com.heinvandermerwe.vibelens/` | `%APPDATA%\com.heinvandermerwe.vibelens\` |
 | Worksheets (agent-writable) | `~/Documents/VibeLens/` | `Documents\VibeLens\` |
-| Secrets | Keychain, service `com.heinvandermerwe.vibelens` | Credential Manager, same name |
+| Secrets | With Touch ID: `secrets.sealed` in the config directory. Otherwise Keychain, service `com.heinvandermerwe.vibelens` | Credential Manager, same name |
 
-Override the workspace with `VIBELENS_WORKSPACE=/path`.
+Override the workspace with `VIBELENS_WORKSPACE=/path`. `VIBELENS_SECRETS=keychain` keeps secrets in the keychain on a Mac with Touch ID.
 
 ## Keyboard shortcuts
 | | |

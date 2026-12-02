@@ -41,6 +41,26 @@ pub fn run() {
                 );
             }
 
+            // A Redshift connection that signs in with Microsoft Entra opens the sign-in page
+            // in the user's browser. Only the Microsoft sign-in address is ever opened this way.
+            let opener_app = app.handle().clone();
+            vibelens_core::redshift::set_url_opener(std::sync::Arc::new(move |url: &str| {
+                use tauri_plugin_opener::OpenerExt;
+                if !url.starts_with("https://login.microsoftonline.com/") {
+                    return Err(vibelens_core::CoreError::Invalid(
+                        "refusing to open a sign-in address that is not Microsoft's".into(),
+                    ));
+                }
+                opener_app
+                    .opener()
+                    .open_url(url, None::<&str>)
+                    .map_err(|e| {
+                        vibelens_core::CoreError::Other(format!(
+                            "cannot open the browser for the Microsoft sign-in: {e}"
+                        ))
+                    })
+            }));
+
             let state =
                 state::AppState::build(config_dir, workspace_dir).map_err(|e| e.to_string())?;
             let connections = state.connections.clone();

@@ -157,3 +157,6 @@ target/
 
 # Claude working files
 Claude outputs/
+
+# Local tool state
+.claude-flow/

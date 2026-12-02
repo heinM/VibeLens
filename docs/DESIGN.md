@@ -116,6 +116,7 @@
 | Profiles (no secrets) | `<app_config_dir>/profiles.json` (0600) | yes |
 | Provider configs (no keys) | `<app_config_dir>/providers.json` | yes |
 | Passwords, SSH secrets, LLM API keys | macOS Keychain (one item, `vault-bundle`) / Windows Credential Manager (one entry per secret), service `com.heinvandermerwe.vibelens` | yes (OS-encrypted); cached in process memory after the first read on macOS |
+| The same, on a Mac with Touch ID | `secrets.sealed` in the config directory (`vault::sealed`): AES-256-GCM under a random data key, which is wrapped by a Secure Enclave key that needs Touch ID (login password as the system's fallback). The keychain is not used, because its prompt can only take the login password and returns for every build that is not Developer ID signed. The keychain's secrets are copied in when the file is first made and left where they are. `VIBELENS_SECRETS=keychain` keeps the keychain. | yes; one unlock per launch, then cached in process memory. Bound to this Mac: the file is useless elsewhere, and a new Mac means saving the passwords again |
 | SSO access/refresh token | `~/.aws/sso/cache/*.json` | **yes, plaintext JSON, like the AWS CLI** |
 | IAM DB tokens, Secrets Manager values | process memory (`SecretString`) | no |
 | Worksheets | `~/Documents/VibeLens/` (override: `VIBELENS_WORKSPACE`) | yes |

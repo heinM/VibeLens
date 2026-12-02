@@ -37,8 +37,11 @@ export function StatusBar() {
           </Chip>
         ) : (
           info.data && (
-            <span className="inline-flex items-center gap-1" title="Secrets are stored in the OS keychain">
-              <ShieldCheck className="size-3 text-ok" /> Keychain
+            <span
+              className="inline-flex items-center gap-1"
+              title={info.data.vaultBackend === "touchId" ? "Secrets are in an encrypted file that Touch ID unlocks once per launch" : "Secrets are stored in the OS keychain"}
+            >
+              <ShieldCheck className="size-3 text-ok" /> {info.data.vaultBackend === "touchId" ? "Touch ID" : "Keychain"}
             </span>
           )
         )}

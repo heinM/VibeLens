@@ -263,7 +263,18 @@ export interface ExpireSnapshotsResult {
 
 // ---------- redshift ----------
 export type RedshiftTarget = { kind: "provisioned"; clusterIdentifier: string } | { kind: "serverless"; workgroupName: string };
-export type RedshiftAuth = { kind: "iamIdentity" } | { kind: "dbUser"; dbUser: string } | { kind: "secret"; secretArn: string };
+export type RedshiftAuth =
+  | { kind: "iamIdentity" }
+  | { kind: "dbUser"; dbUser: string }
+  | { kind: "secret"; secretArn: string }
+  /** Microsoft Entra sign-in in the browser and a direct connection to the endpoint. `target` and `aws` are ignored. */
+  | { kind: "entraBrowser"; host: string; port: number; tenantId: string; clientId: string; scope: string; listenPort: number; pgproxy?: RedshiftProxyOptions | null };
+/** A capitec/pg-proxy in front of Redshift. `tokenLogin`: the proxy checks the Entra token itself (its OIDC_AUTH). */
+export interface RedshiftProxyOptions {
+  tokenLogin: boolean;
+  healthUrl: string | null;
+  caCertPath: string | null;
+}
 export interface RedshiftOptions {
   target: RedshiftTarget;
   database: string;
@@ -677,5 +688,6 @@ export interface AppInfo {
   version: string;
   configDir: string;
   workspaceDir: string;
-  vaultBackend: "keychain" | "memory";
+  /** `touchId`: an encrypted file on a Mac, unlocked with Touch ID once per launch. */
+  vaultBackend: "keychain" | "touchId" | "memory";
 }

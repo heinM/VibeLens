@@ -76,6 +76,18 @@ fn redshift_notes(p: &ConnectionProfile) -> String {
          - Statements run through the Redshift Data API: each statement runs in its own session and commits on its own. There are no multi-statement transactions; BEGIN, COMMIT, ROLLBACK, START TRANSACTION, END and ABORT are refused, and SET only lasts for its own statement. A script that fails part-way leaves the earlier statements applied, so make each step safe on its own.\n\
          - Read-only calls are checked to be plain queries (SELECT, WITH, SHOW, EXPLAIN) and refused otherwise; there is no READ ONLY session. Tables are addressed as schema.table; get_schema lists schemas, tables and columns (Redshift has no indexes or enforced keys to show). Results are capped at 100 MB per statement by the Data API.\n",
     );
+    // A direct connection (Microsoft Entra sign-in) follows the same rules without the Data API.
+    if p.redshift.as_ref().is_some_and(|o| o.auth.is_direct()) {
+        s = s
+            .replace(
+                "Statements run through the Redshift Data API: each statement runs in its own session and commits on its own.",
+                "Statements run over a direct connection, one at a time, and each commits on its own.",
+            )
+            .replace(
+                " Results are capped at 100 MB per statement by the Data API.",
+                "",
+            );
+    }
     if let Some(db) = p
         .redshift
         .as_ref()
@@ -481,6 +493,23 @@ mod tests {
             "secret_user",
         ] {
             assert!(!s.contains(leak), "{leak}");
+        }
+        // A direct connection is not described as the Data API, and names no host or tenant.
+        let mut direct = p.clone();
+        direct.redshift.as_mut().unwrap().auth = RedshiftAuth::EntraBrowser {
+            host: "secret-host.example.com".into(),
+            port: 5439,
+            tenant_id: "secret-tenant".into(),
+            client_id: "secret-client".into(),
+            scope: "api://secret-client/jdbc_login".into(),
+            listen_port: 7890,
+            pgproxy: None,
+        };
+        let d = build_system_prompt(Some(&direct), &AgentContext::default());
+        assert!(d.contains("over a direct connection") && d.contains("BEGIN, COMMIT"));
+        assert!(!d.contains("Data API"), "{d}");
+        for leak in ["secret-host", "secret-tenant", "secret-client"] {
+            assert!(!d.contains(leak), "{leak}");
         }
         let pg = build_system_prompt(
             Some(&profile(Environment::Dev, AiDataAccess::Results)),

@@ -21,6 +21,39 @@ fn invalid<T>(message: impl Into<String>) -> Result<T> {
 /// that a database user is only meaningful for a provisioned cluster. Called when a profile is
 /// saved (through `cleartext::check_profile`) and again before it is used.
 pub fn validate_options(o: &RedshiftOptions) -> Result<()> {
+    // A direct connection uses neither the Data API target nor an AWS identity: only the
+    // database and its own fields are sent anywhere, so only those are held to a rule.
+    if let RedshiftAuth::EntraBrowser {
+        host,
+        port,
+        tenant_id,
+        client_id,
+        scope,
+        listen_port,
+        pgproxy,
+    } = &o.auth
+    {
+        database_name_ok(&o.database)?;
+        endpoint_host_ok(host)?;
+        if *port == 0 {
+            return invalid("the endpoint port must be between 1 and 65535");
+        }
+        entra_tenant_ok(tenant_id)?;
+        entra_client_id_ok(client_id)?;
+        entra_scope_ok(scope)?;
+        if *listen_port < 1024 {
+            return invalid("the sign-in redirect port must be between 1024 and 65535");
+        }
+        if let Some(p) = pgproxy {
+            if let Some(url) = p.health_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                proxy_health_url_ok(url)?;
+            }
+            if p.ca_cert_path.as_deref().is_some_and(|c| c.contains('\0')) {
+                return invalid("the CA certificate path is not valid");
+            }
+        }
+        return Ok(());
+    }
     match &o.target {
         RedshiftTarget::Provisioned { cluster_identifier } => {
             cluster_identifier_ok(cluster_identifier)?
@@ -30,7 +63,7 @@ pub fn validate_options(o: &RedshiftOptions) -> Result<()> {
     database_name_ok(&o.database)?;
     region_ok(&o.aws.region)?;
     match &o.auth {
-        RedshiftAuth::IamIdentity => {}
+        RedshiftAuth::IamIdentity | RedshiftAuth::EntraBrowser { .. } => {}
         RedshiftAuth::DbUser { db_user } => {
             if matches!(o.target, RedshiftTarget::Serverless { .. }) {
                 return invalid(
@@ -210,6 +243,98 @@ pub fn region_ok(s: &str) -> Result<()> {
         Ok(())
     } else {
         invalid("the AWS region is not valid: expected a region code such as eu-west-1")
+    }
+}
+
+/// Endpoint host of a direct connection: a DNS name of at most 253 bytes made of labels of
+/// letters, digits and hyphens. The access token is sent only there, over TLS verified against
+/// this name, so an IP address (which no certificate would match) is refused.
+pub fn endpoint_host_ok(s: &str) -> Result<()> {
+    let s = s.trim();
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    let ok = (1..=253).contains(&s.len())
+        && s.contains('.')
+        && s.split('.').all(label_ok)
+        && s.rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()));
+    if ok {
+        Ok(())
+    } else {
+        invalid(
+            "the endpoint host is not valid: use the cluster or workgroup endpoint's DNS name \
+             (for example name.abc123.eu-west-1.redshift.amazonaws.com), without a scheme, port \
+             or path",
+        )
+    }
+}
+
+/// Health listener of a PGProxy: an `http://` or `https://` URL with a host and no credentials.
+pub fn proxy_health_url_ok(s: &str) -> Result<()> {
+    let ok = url::Url::parse(s.trim()).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some_and(|h| !h.is_empty())
+            && u.username().is_empty()
+            && u.password().is_none()
+    });
+    if ok {
+        Ok(())
+    } else {
+        invalid(
+            "the PGProxy health URL is not valid: use http:// or https:// and the host and port \
+             of its health listener, for example http://pgproxy.internal:8080",
+        )
+    }
+}
+
+/// Entra tenant: a tenant id (GUID) or a verified domain. It becomes one path segment of the
+/// sign-in URL, so only letters, digits, dots and hyphens are accepted.
+pub fn entra_tenant_ok(s: &str) -> Result<()> {
+    let s = s.trim();
+    let ok = (1..=253).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && !s.starts_with('.')
+        && !s.contains("..");
+    if ok {
+        Ok(())
+    } else {
+        invalid("the Entra tenant is not valid: use the tenant id (a GUID) or the tenant's domain")
+    }
+}
+
+/// Entra application (client) id: a GUID, accepted as 1 to 64 letters, digits or hyphens.
+pub fn entra_client_id_ok(s: &str) -> Result<()> {
+    let s = s.trim();
+    let ok =
+        (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if ok {
+        Ok(())
+    } else {
+        invalid("the Entra client id is not valid: use the application (client) id, a GUID")
+    }
+}
+
+/// OAuth scope(s) to request: 1 to 512 visible ASCII characters, several separated by single
+/// spaces, none of the characters OAuth forbids in a scope (`"` and `\`).
+pub fn entra_scope_ok(s: &str) -> Result<()> {
+    let s = s.trim();
+    let ok = (1..=512).contains(&s.len())
+        && s.bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\' || b == b' ')
+        && !s.contains("  ");
+    if ok {
+        Ok(())
+    } else {
+        invalid(
+            "the scope is not valid: use the scope of the Entra application, for example \
+             api://<client id>/jdbc_login",
+        )
     }
 }
 
@@ -473,5 +598,92 @@ mod tests {
         let mut bad = good;
         bad.as_object_mut().unwrap().remove("auth");
         assert!(serde_json::from_value::<RedshiftOptions>(bad).is_err());
+    }
+
+    fn entra() -> RedshiftAuth {
+        RedshiftAuth::EntraBrowser {
+            host: "wh-1.abc123.eu-west-1.redshift.amazonaws.com".into(),
+            port: 5439,
+            tenant_id: "11111111-2222-3333-4444-555555555555".into(),
+            client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+            scope: "api://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee/jdbc_login".into(),
+            listen_port: 7890,
+            pgproxy: None,
+        }
+    }
+
+    /// A direct connection ignores the Data API target and the region (the form leaves them
+    /// blank), and every field of its own is checked.
+    #[test]
+    fn entra_browser_fields() {
+        let mut o = opts(
+            RedshiftTarget::Provisioned {
+                cluster_identifier: String::new(),
+            },
+            entra(),
+        );
+        o.aws.region = String::new();
+        validate_options(&o).unwrap();
+
+        let with = |f: &dyn Fn(&mut RedshiftAuth)| {
+            let mut o = o.clone();
+            f(&mut o.auth);
+            validate_options(&o)
+        };
+        macro_rules! set {
+            ($field:ident, $value:expr) => {
+                with(&|a| {
+                    if let RedshiftAuth::EntraBrowser { $field, .. } = a {
+                        *$field = $value;
+                    }
+                })
+            };
+        }
+        for h in [
+            "",
+            "localhost",
+            "10.0.0.1",
+            "https://x.redshift.amazonaws.com",
+            "x.redshift.amazonaws.com:5439",
+            "x.redshift.amazonaws.com/dev",
+            "-x.example.com",
+        ] {
+            assert!(set!(host, h.to_string()).is_err(), "{h}");
+        }
+        assert!(set!(port, 0).is_err());
+        assert!(set!(listen_port, 80).is_err());
+        let proxy = |health: &str| {
+            set!(
+                pgproxy,
+                Some(crate::model::RedshiftProxyOptions {
+                    token_login: true,
+                    health_url: Some(health.to_string()),
+                    ca_cert_path: None,
+                })
+            )
+        };
+        assert!(proxy("http://pgproxy.internal:8080").is_ok());
+        assert!(proxy("").is_ok());
+        for bad in [
+            "pgproxy.internal:8080",
+            "ftp://pgproxy",
+            "http://u:p@pgproxy:8080",
+        ] {
+            assert!(proxy(bad).is_err(), "{bad}");
+        }
+        for tenant in ["", "a/b", "a b", "..", "x?y=1"] {
+            assert!(set!(tenant_id, tenant.to_string()).is_err(), "{tenant}");
+        }
+        assert!(set!(tenant_id, "contoso.onmicrosoft.com".to_string()).is_ok());
+        for id in ["", "a b", "id&x=1"] {
+            assert!(set!(client_id, id.to_string()).is_err(), "{id}");
+        }
+        for sc in ["", "a  b", "a\nb", "a\"b"] {
+            assert!(set!(scope, sc.to_string()).is_err(), "{sc:?}");
+        }
+        assert!(set!(scope, "api://x/jdbc_login offline_access".to_string()).is_ok());
+        let mut bad_db = o.clone();
+        bad_db.database = "Bad Name".into();
+        assert!(validate_options(&bad_db).is_err());
     }
 }
