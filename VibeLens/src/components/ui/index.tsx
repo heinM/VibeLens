@@ -1,6 +1,6 @@
 // Shared UI primitives. Both frontend modules use these so the app looks like one product.
 // Extend by adding new exports; don't change existing prop contracts.
-import { forwardRef, useEffect, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from "react";
+import { forwardRef, useEffect, useState, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes } from "react";
 import { Loader2, X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import type { Environment } from "../../ipc/types";
@@ -166,6 +166,15 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onCancel: () => void;
 }) {
+  const [typed, setTyped] = useState("");
+  // The dialog stays mounted between uses: start each one with an empty box.
+  useEffect(() => {
+    if (!open) setTyped("");
+  }, [open]);
+  const matches = !requireTyping || typedMatches(typed, requireTyping);
+  const confirm = () => {
+    if (matches) onConfirm();
+  };
   return (
     <Dialog
       open={open}
@@ -176,39 +185,56 @@ export function ConfirmDialog({
           <Button variant="ghost" onClick={onCancel}>
             Cancel
           </Button>
-          <ConfirmButton requireTyping={requireTyping} danger={danger} onConfirm={onConfirm}>
+          <Button
+            variant={danger ? "danger" : "primary"}
+            disabled={!matches}
+            title={matches ? undefined : `Type "${requireTyping}" in the box above first`}
+            onClick={confirm}
+          >
             {confirmText}
-          </ConfirmButton>
+          </Button>
         </>
       }
     >
       <div className="space-y-3 text-[13px]">{body}</div>
       {requireTyping && (
-        <div className="mt-4">
-          <Field label={`Type "${requireTyping}" to confirm`}>
-            <Input id="vg-confirm-typing" autoFocus autoComplete="off" />
-          </Field>
+        <div className="mt-4 flex flex-col gap-1.5">
+          {/* Not a Field label: those are shown in capitals, which would misstate the name. */}
+          <label htmlFor="vg-confirm-typing" className="text-[12px] text-muted">
+            To confirm, type <span className="selectable rounded bg-bg px-1 py-0.5 font-mono text-fg">{requireTyping}</span> below
+          </label>
+          <Input
+            id="vg-confirm-typing"
+            autoFocus
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            value={typed}
+            placeholder={requireTyping}
+            aria-invalid={typed.trim() !== "" && !matches}
+            onChange={(e) => setTyped(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                confirm();
+              }
+            }}
+          />
+          {typed.trim() !== "" && !matches && <span className="text-[11px] text-danger">That does not match the name yet.</span>}
         </div>
       )}
     </Dialog>
   );
 }
 
-function ConfirmButton({ requireTyping, danger, onConfirm, children }: { requireTyping?: string; danger?: boolean; onConfirm: () => void; children: ReactNode }) {
-  return (
-    <Button
-      variant={danger ? "danger" : "primary"}
-      onClick={() => {
-        if (requireTyping) {
-          const v = (document.getElementById("vg-confirm-typing") as HTMLInputElement | null)?.value;
-          if (v !== requireTyping) return;
-        }
-        onConfirm();
-      }}
-    >
-      {children}
-    </Button>
-  );
+/**
+ * Whether what was typed names the thing being confirmed. Case and surrounding or repeated
+ * spaces are ignored: the point is a deliberate act, not a spelling test.
+ */
+export function typedMatches(typed: string, expected: string): boolean {
+  const norm = (v: string) => v.trim().replace(/\s+/g, " ").toLowerCase();
+  return norm(typed) === norm(expected);
 }
 
 export function EmptyState({ icon, title, children }: { icon?: ReactNode; title: string; children?: ReactNode }) {
