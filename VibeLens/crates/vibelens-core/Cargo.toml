@@ -43,7 +43,7 @@ base64 = "0.23.1"
 # A request body that is wiped when reqwest drops it (redshift::entra; already in the lockfile).
 bytes = "1.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
-datafusion = { version = "54", optional = true }
+datafusion = { version = "56", optional = true }
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
 dirs = "7.0.0"
 futures-util = "0.3.34"
