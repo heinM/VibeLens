@@ -71,6 +71,12 @@ pub const SERVICES: &[(&str, &str)] = &[
         "mysql-tls",
         "a MySQL server whose certificate is valid for 127.0.0.1, signed by the CA in VG_TEST_MYSQL_CA",
     ),
+    (
+        "pgproxy",
+        "a capitec/pg-proxy 1.6+ with OIDC_AUTH and TLS in front of Postgres, \
+         VG_TEST_PGPROXY=\"host=… port=… user=… password=<JWT> dbname=… mode=blocking|shunt \
+         role=<OIDC_ROLE_MAP role, if any>\"",
+    ),
 ];
 
 /// Whether a test may skip for lack of `service` when `VG_TEST_REQUIRE` holds `require`.

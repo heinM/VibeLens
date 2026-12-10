@@ -15,7 +15,7 @@ use tokio_postgres::{Client, Config, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::PgConnectParams;
-use super::error::{error_chain, map_pg_error};
+use super::error::{error_chain, is_pgproxy_block, map_pg_error};
 use crate::error::{CoreError, Result};
 use crate::model::ResolvedCredentials;
 use crate::ports::CredentialFn;
@@ -40,6 +40,10 @@ pub(super) struct Shared {
     /// Cleared once the server rejected the session reset as unsupported (some
     /// Postgres-compatible services); resets then only roll back.
     pub full_reset: AtomicBool,
+    /// Cleared once a capitec/pg-proxy refused `SET SESSION AUTHORIZATION DEFAULT` (1.6.0 and
+    /// later in JWT mode with per-user roles, where the session runs as the role the proxy
+    /// assigned); resets then leave the session role alone.
+    pub reset_authorization: AtomicBool,
 }
 
 impl Shared {
@@ -51,6 +55,11 @@ impl Shared {
             .pgproxy
             .as_ref()
             .is_some_and(|p| p.forbids_transactions())
+    }
+
+    /// The endpoint is a capitec/pg-proxy, in any mode.
+    fn behind_pgproxy(&self) -> bool {
+        self.params.options.pgproxy.is_some()
     }
 }
 
@@ -84,10 +93,18 @@ impl PgManager {
     }
 }
 
-/// Everything [`RESET_SESSION`] does after its `ROLLBACK`.
+/// The part of [`RESET_SESSION`] a capitec/pg-proxy may refuse (see
+/// [`Shared::reset_authorization`]).
+macro_rules! reset_auth {
+    () => {
+        "SET SESSION AUTHORIZATION DEFAULT; "
+    };
+}
+
+/// Everything [`RESET_SESSION`] does after `ROLLBACK` and `SET SESSION AUTHORIZATION DEFAULT`.
 macro_rules! reset_body {
     () => {
-        "SET SESSION AUTHORIZATION DEFAULT; RESET ALL; CLOSE ALL; UNLISTEN *; \
+        "RESET ALL; CLOSE ALL; UNLISTEN *; \
          SELECT pg_catalog.pg_advisory_unlock_all(); \
          DISCARD PLANS; DISCARD TEMP; DISCARD SEQUENCES"
     };
@@ -99,18 +116,45 @@ macro_rules! reset_body {
 /// an enum or composite would fail with "prepared statement does not exist". Statements the
 /// *user* prepared are removed separately by [`DROP_USER_PREPARED`].
 ///
-/// Through capitec/pg-proxy the whole string is classified by its first keyword: `ROLLBACK` and
-/// `SET` are on its skip list, so the reset never costs an LLM analysis round trip.
-const RESET_SESSION: &str = concat!("ROLLBACK; ", reset_body!());
+/// Through capitec/pg-proxy 1.6+ in JWT mode the string passes its session policy, which refuses
+/// `SET SESSION AUTHORIZATION` when sessions run as per-user roles (see
+/// [`Shared::reset_authorization`]).
+const RESET_SESSION: &str = concat!("ROLLBACK; ", reset_auth!(), reset_body!());
 
 /// [`RESET_SESSION`] for a pg-proxy in shunt mode, which refuses every transaction-control
 /// statement (`ROLLBACK` included). No transaction can be open there, so nothing is lost.
-const RESET_SESSION_NO_TX: &str = reset_body!();
+const RESET_SESSION_NO_TX: &str = concat!(reset_auth!(), reset_body!());
+
+/// [`RESET_SESSION`] without `SET SESSION AUTHORIZATION DEFAULT`, for a pg-proxy that refuses it.
+const RESET_SESSION_KEEP_ROLE: &str = concat!("ROLLBACK; ", reset_body!());
+
+/// [`RESET_SESSION_NO_TX`] without `SET SESSION AUTHORIZATION DEFAULT`.
+const RESET_SESSION_NO_TX_KEEP_ROLE: &str = reset_body!();
 
 /// Deallocates every prepared statement whose name is not one of the driver's own (`s<digits>`).
+///
+/// Not sent to a capitec/pg-proxy: 1.6.0 and later refuse every `DO` block in JWT mode, and
+/// without JWT the block would cost an LLM analysis on every reset. A statement the user
+/// `PREPARE`d there stays until the pooled session closes.
 const DROP_USER_PREPARED: &str = "DO $vg$ DECLARE r record; BEGIN \
     FOR r IN SELECT name FROM pg_catalog.pg_prepared_statements WHERE name !~ '^s[0-9]+$' LOOP \
     EXECUTE format('DEALLOCATE %I', r.name); END LOOP; END $vg$";
+
+/// Why [`Shared::try_reset_session`] failed.
+enum ResetError {
+    /// A capitec/pg-proxy refused the string; it was not forwarded, so nothing in it ran.
+    Refused(tokio_postgres::Error),
+    Other(String),
+}
+
+impl ResetError {
+    fn into_message(self) -> String {
+        match self {
+            ResetError::Refused(e) => format!("connection reset refused: {}", error_chain(&e)),
+            ResetError::Other(m) => m,
+        }
+    }
+}
 
 /// The reset was rejected because the server does not implement part of it (SQLSTATE class 0A or
 /// 42, e.g. a Postgres-compatible service without `UNLISTEN` or `pg_advisory_unlock_all`).
@@ -371,15 +415,45 @@ impl Shared {
     /// discards session state (see [`RESET_SESSION`]). The statements are pipelined, so this is
     /// one round trip. Errors mean the connection must not be reused.
     pub(super) async fn reset_session(&self, client: &Client) -> std::result::Result<(), String> {
+        let auth = self.reset_authorization.load(Ordering::Relaxed);
+        match self.try_reset_session(client, auth).await {
+            Ok(()) => Ok(()),
+            // The proxy refused the string before it reached the server, so nothing in it ran.
+            // The only part pg-proxy refuses is the role reset (per-user roles in JWT mode):
+            // stop sending it and reset again.
+            Err(ResetError::Refused(e)) if auth => {
+                self.reset_authorization.store(false, Ordering::Relaxed);
+                tracing::info!(
+                    error = %error_chain(&e),
+                    "pg-proxy refused SET SESSION AUTHORIZATION; session resets keep the role"
+                );
+                self.try_reset_session(client, false)
+                    .await
+                    .map_err(ResetError::into_message)
+            }
+            Err(e) => Err(e.into_message()),
+        }
+    }
+
+    async fn try_reset_session(
+        &self,
+        client: &Client,
+        auth: bool,
+    ) -> std::result::Result<(), ResetError> {
         let full = self.full_reset.load(Ordering::Relaxed);
         let no_tx = self.no_transactions();
+        let proxied = self.behind_pgproxy();
         let reset = async {
             if full {
-                let sql = if no_tx {
-                    RESET_SESSION_NO_TX
-                } else {
-                    RESET_SESSION
+                let sql = match (no_tx, auth) {
+                    (false, true) => RESET_SESSION,
+                    (true, true) => RESET_SESSION_NO_TX,
+                    (false, false) => RESET_SESSION_KEEP_ROLE,
+                    (true, false) => RESET_SESSION_NO_TX_KEEP_ROLE,
                 };
+                if proxied {
+                    return client.simple_query(sql).await.map(|_| ());
+                }
                 let (reset, prepared) = tokio::join!(
                     client.simple_query(sql),
                     client.simple_query(DROP_USER_PREPARED)
@@ -392,17 +466,22 @@ impl Shared {
                 }
                 reset.map(|_| ())
             } else if no_tx {
-                client
-                    .simple_query("SET SESSION AUTHORIZATION DEFAULT; RESET ALL")
-                    .await
-                    .map(|_| ())
+                let sql = if auth {
+                    concat!(reset_auth!(), "RESET ALL")
+                } else {
+                    "RESET ALL"
+                };
+                client.simple_query(sql).await.map(|_| ())
             } else {
                 client.simple_query("ROLLBACK").await.map(|_| ())
             }
         };
         match tokio::time::timeout(RESET_TIMEOUT, reset).await {
-            Err(_) => Err("connection reset timed out".into()),
+            Err(_) => Err(ResetError::Other("connection reset timed out".into())),
             Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) if proxied && e.as_db_error().is_some_and(is_pgproxy_block) => {
+                Err(ResetError::Refused(e))
+            }
             Ok(Err(e)) if full && reset_unsupported(&e) => {
                 self.full_reset.store(false, Ordering::Relaxed);
                 tracing::warn!(
@@ -419,9 +498,12 @@ impl Shared {
                     .simple_query("ROLLBACK")
                     .await
                     .map(|_| ())
-                    .map_err(|e| format!("rollback failed: {}", error_chain(&e)))
+                    .map_err(|e| ResetError::Other(format!("rollback failed: {}", error_chain(&e))))
             }
-            Ok(Err(e)) => Err(format!("connection reset failed: {}", error_chain(&e))),
+            Ok(Err(e)) => Err(ResetError::Other(format!(
+                "connection reset failed: {}",
+                error_chain(&e)
+            ))),
         }
     }
 
