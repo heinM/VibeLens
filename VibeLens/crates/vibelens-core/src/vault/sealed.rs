@@ -8,6 +8,18 @@
 //! One unlock per process: the data key stays in memory after the first read or write, so later
 //! reads and writes do not ask again. A write always starts from a fresh read of the file, as in
 //! [`BundledVault`], so that two running instances do not drop each other's secrets.
+//!
+//! What the file is protected against, and what not. Since format 2 the guard key and the
+//! wrapped data key are bound into the encryption (their SHA-256 in the AAD), so neither can be
+//! swapped without the secrets failing to decrypt. That does not stop a process running as the
+//! user from writing a whole new file under a data key and guard key of its own; the guard
+//! refuses a key that works without the user ([`super::enclave`]), which is what stops such a
+//! file from unlocking silently and then collecting the passwords saved into it. A file that
+//! fails any check is an error: it is never replaced by an empty one or by a fresh import.
+//!
+//! The keychain bundle an older version kept is copied in when the file is first made, and
+//! removed once a write of the file has been read back and decrypted in the same session, so a
+//! deleted file cannot bring old secrets back.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -21,6 +33,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::Engine;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{Bundle, BundledVault};
@@ -31,10 +44,14 @@ use crate::profiles::atomic::atomic_write;
 /// File name in the app's config directory.
 pub const SEALED_FILE: &str = "secrets.sealed";
 
-const VERSION: u32 = 1;
+/// The format written. Format 1 (constant AAD) is still read, and rewritten as 2 on the next save.
+const VERSION: u32 = 2;
 const KEY_LEN: usize = 32;
-/// Bound into the encryption, so a blob from another format or purpose does not decrypt.
-const AAD: &[u8] = b"vibelens-secrets-v1";
+/// Format 1's AAD: bound into the encryption, so a blob from another format or purpose does not
+/// decrypt.
+const AAD_V1: &[u8] = b"vibelens-secrets-v1";
+/// Format 2's AAD prefix; the hashes of the guard key and the wrapped key follow.
+const AAD_V2: &[u8] = b"vibelens-secrets-v2";
 /// After the user cancels the prompt, requests in this window fail without asking again: one
 /// connect can read several secrets, and each would otherwise bring the prompt back.
 const CANCEL_QUIET: Duration = Duration::from_secs(3);
@@ -84,13 +101,17 @@ struct State {
     unlocked: Option<Unlocked>,
     cache: Option<Bundle>,
     cancelled_at: Option<Instant>,
+    /// The keychain copy was removed (or confirmed gone) in this process.
+    legacy_retired: bool,
 }
 
 /// See the module docs.
 pub struct SealedVault {
     path: PathBuf,
     guard: Arc<dyn KeyGuard>,
-    /// Where secrets were kept before. Copied into the file when the file is first made.
+    /// Where secrets were kept before. Copied into the file when the file is first made, and
+    /// removed after a confirmed write (see [`SealedVault::retire_legacy`]). `None` when the
+    /// user chose the keychain (`VIBELENS_SECRETS=keychain`): this vault is not used then.
     legacy: Option<BundledVault>,
     state: tokio::sync::Mutex<State>,
 }
@@ -110,6 +131,18 @@ fn damaged(path: &Path) -> CoreError {
         "the saved secrets file is damaged ({})",
         path.display()
     ))
+}
+
+/// The AAD for `version`. Format 2 binds the file's header to its secrets: the AES-GCM tag no
+/// longer verifies if `guard_key` or `wrapped_key` is replaced.
+fn aad(version: u32, wrapped: &Wrapped) -> Vec<u8> {
+    if version == 1 {
+        return AAD_V1.to_vec();
+    }
+    let mut aad = AAD_V2.to_vec();
+    aad.extend_from_slice(&Sha256::digest(&wrapped.guard_key));
+    aad.extend_from_slice(&Sha256::digest(&wrapped.wrapped_key));
+    aad
 }
 
 fn aead(key: &[u8]) -> Result<LessSafeKey> {
@@ -135,7 +168,7 @@ impl SealedVault {
             Err(e) => return Err(e.into()),
         };
         let file: SealedFile = serde_json::from_slice(&bytes).map_err(|_| damaged(&self.path))?;
-        if file.version != VERSION {
+        if !(1..=VERSION).contains(&file.version) {
             return Err(CoreError::Vault(format!(
                 "the saved secrets file was written by a newer version of VibeLens ({})",
                 self.path.display()
@@ -156,7 +189,7 @@ impl SealedVault {
         aead(&unlocked.key)?
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
-                Aad::from(AAD),
+                Aad::from(aad(VERSION, &unlocked.wrapped)),
                 &mut *data,
             )
             .map_err(|_| CoreError::Vault("could not encrypt secrets".into()))?;
@@ -224,7 +257,59 @@ impl SealedVault {
         let unlocked = Unlocked { wrapped, key };
         self.write_file(&unlocked, &bundle).await?;
         state.unlocked = Some(unlocked);
+        self.retire_legacy(state, &bundle).await;
         Ok(bundle)
+    }
+
+    /// Removes the keychain bundle an older version kept, once per process and only after the
+    /// file just written has been read back and decrypted with the key in memory to exactly
+    /// `bundle`. Until then the keychain copy is the only other copy of the secrets. Failures
+    /// are logged and leave it for the next session.
+    async fn retire_legacy(&self, state: &mut State, bundle: &Bundle) {
+        let Some(legacy) = &self.legacy else {
+            return;
+        };
+        if state.legacy_retired {
+            return;
+        }
+        let confirmed = match (self.read_file().await, &state.unlocked) {
+            (Ok(Some(file)), Some(unlocked)) => self
+                .decrypt(&file, unlocked)
+                .is_ok_and(|read| read.0 == bundle.0),
+            _ => false,
+        };
+        if !confirmed {
+            tracing::debug!("secrets file not confirmed; keychain copy kept");
+            return;
+        }
+        match legacy.remove_bundle().await {
+            Ok(()) => state.legacy_retired = true,
+            Err(e) => tracing::debug!("could not remove the keychain copy of the secrets: {e}"),
+        }
+    }
+
+    /// The secrets in `file`, if it is sealed under `unlocked`'s key and header.
+    fn decrypt(&self, file: &SealedFile, unlocked: &Unlocked) -> Result<Bundle> {
+        let decode = |s: &str| b64().decode(s).map_err(|_| damaged(&self.path));
+        let wrapped = Wrapped {
+            guard_key: decode(&file.guard_key)?,
+            wrapped_key: decode(&file.wrapped_key)?,
+        };
+        if wrapped != unlocked.wrapped {
+            return Err(damaged(&self.path));
+        }
+        let nonce = Nonce::try_assume_unique_for_key(&decode(&file.nonce)?)
+            .map_err(|_| damaged(&self.path))?;
+        let mut data = Zeroizing::new(decode(&file.secrets)?);
+        let plain = aead(&unlocked.key)?
+            .open_in_place(nonce, Aad::from(aad(file.version, &wrapped)), &mut data)
+            .map_err(|_| damaged(&self.path))?;
+        // Not formatted: serde errors can quote the input, which is the secrets.
+        let bundle = serde_json::from_slice::<HashMap<String, String>>(plain)
+            .map(Bundle)
+            .map_err(|_| damaged(&self.path));
+        plain.zeroize();
+        bundle
     }
 
     /// The secrets as they are on disk now, unlocking or creating the file as needed.
@@ -242,24 +327,13 @@ impl SealedVault {
             state.unlocked = None;
             self.unlock(state, wrapped).await?;
         }
-        let key = &state.unlocked.as_ref().expect("unlocked above").key;
-        let nonce = Nonce::try_assume_unique_for_key(&decode(&file.nonce)?)
-            .map_err(|_| damaged(&self.path))?;
-        let mut data = Zeroizing::new(decode(&file.secrets)?);
-        let plain = aead(key)?
-            .open_in_place(nonce, Aad::from(AAD), &mut data)
-            .map_err(|_| damaged(&self.path))?;
-        // Not formatted: serde errors can quote the input, which is the secrets.
-        let bundle = serde_json::from_slice::<HashMap<String, String>>(plain)
-            .map(Bundle)
-            .map_err(|_| damaged(&self.path));
-        plain.zeroize();
-        bundle
+        self.decrypt(&file, state.unlocked.as_ref().expect("unlocked above"))
     }
 
     async fn store(&self, state: &mut State, bundle: Bundle) -> Result<()> {
         let unlocked = state.unlocked.as_ref().expect("load unlocks");
         self.write_file(unlocked, &bundle).await?;
+        self.retire_legacy(state, &bundle).await;
         state.cache = Some(bundle);
         Ok(())
     }
@@ -343,7 +417,11 @@ mod tests {
             self.unlocks.fetch_add(1, Ordering::SeqCst);
             match *self.refuse.lock().unwrap() {
                 Some(why) => Err(why()),
-                None => Ok(Zeroizing::new(xor(&wrapped.wrapped_key))),
+                // Bytes past the key length are ignored, so a test can change the wrapped key
+                // without changing the data key.
+                None => Ok(Zeroizing::new(xor(
+                    &wrapped.wrapped_key[..wrapped.wrapped_key.len().min(KEY_LEN)]
+                ))),
             }
         }
     }
@@ -504,8 +582,15 @@ mod tests {
         );
     }
 
+    fn keychain_bundle(store: &Arc<CredentialStore>) -> keyring_core::Result<String> {
+        store
+            .build(vault_keys::SERVICE, vault_keys::BUNDLE, None)
+            .unwrap()
+            .get_password()
+    }
+
     #[tokio::test]
-    async fn copies_the_keychain_secrets_once_and_leaves_them_there() {
+    async fn copies_the_keychain_secrets_once_then_removes_them() {
         let dir = tempfile::tempdir().unwrap();
         let guard = Arc::new(FakeGuard::default());
         let store: Arc<CredentialStore> = keyring_core::mock::Store::new().unwrap();
@@ -519,19 +604,140 @@ mod tests {
             "hunter2"
         );
         assert!(
-            store
-                .build(vault_keys::SERVICE, vault_keys::BUNDLE, None)
-                .unwrap()
-                .get_password()
-                .is_ok(),
-            "an older version of the app can still read its secrets"
+            matches!(keychain_bundle(&store), Err(keyring_core::Error::NoEntry)),
+            "the file was read back, so the keychain copy is gone"
         );
 
         // Later changes in the keychain are not picked up: the file is the store from now on.
         keychain().set("later", &secret("x")).await.unwrap();
-        let again = SealedVault::new(path, guard.clone(), Some(keychain()));
+        let again = SealedVault::new(path.clone(), guard.clone(), Some(keychain()));
         assert!(again.get("later").await.unwrap().is_none());
         assert!(again.get("old").await.unwrap().is_some());
+
+        // A deleted file starts empty: nothing old comes back from the keychain.
+        std::fs::remove_file(&path).unwrap();
+        keychain().delete("later").await.unwrap();
+        let fresh = SealedVault::new(path, guard.clone(), Some(keychain()));
+        assert!(fresh.get("old").await.unwrap().is_none());
+    }
+
+    /// A file made by an earlier version keeps the keychain copy until a write in this version
+    /// is confirmed.
+    #[tokio::test]
+    async fn an_existing_file_removes_the_keychain_copy_after_a_confirmed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(FakeGuard::default());
+        let path = dir.path().join(SEALED_FILE);
+        vault(dir.path(), &guard)
+            .set("a", &secret("one"))
+            .await
+            .unwrap();
+        let store: Arc<CredentialStore> = keyring_core::mock::Store::new().unwrap();
+        let keychain = || BundledVault::new(KeychainVault::with_store(store.clone()));
+        keychain().set("a", &secret("one")).await.unwrap();
+
+        let v = SealedVault::new(path, guard.clone(), Some(keychain()));
+        assert!(v.get("a").await.unwrap().is_some());
+        assert!(keychain_bundle(&store).is_ok(), "a read removes nothing");
+        v.set("b", &secret("two")).await.unwrap();
+        assert!(matches!(
+            keychain_bundle(&store),
+            Err(keyring_core::Error::NoEntry)
+        ));
+    }
+
+    /// Writes `bundle` as format 1 did: the constant AAD, nothing bound to the header.
+    fn write_v1(path: &Path, guard: &FakeGuard, bundle: &HashMap<String, String>) {
+        let key = [9u8; KEY_LEN];
+        let wrapped = guard.wrap_new(&key).unwrap();
+        let mut data = serde_json::to_vec(bundle).unwrap();
+        let nonce = [1u8; NONCE_LEN];
+        aead(&key)
+            .unwrap()
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(AAD_V1),
+                &mut data,
+            )
+            .unwrap();
+        let file = SealedFile {
+            version: 1,
+            guard_key: b64().encode(&wrapped.guard_key),
+            wrapped_key: b64().encode(&wrapped.wrapped_key),
+            nonce: b64().encode(nonce),
+            secrets: b64().encode(&data),
+        };
+        std::fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+    }
+
+    fn version_on_disk(path: &Path) -> u64 {
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        file["version"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_format_1_file_still_opens_and_is_rewritten_as_format_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(FakeGuard::default());
+        let path = dir.path().join(SEALED_FILE);
+        write_v1(
+            &path,
+            &guard,
+            &HashMap::from([("a".to_string(), "one".to_string())]),
+        );
+
+        let v = vault(dir.path(), &guard);
+        assert_eq!(v.get("a").await.unwrap().unwrap().expose_secret(), "one");
+        assert_eq!(version_on_disk(&path), 1, "reading does not rewrite");
+        v.set("b", &secret("two")).await.unwrap();
+        assert_eq!(version_on_disk(&path), VERSION as u64);
+
+        let fresh = vault(dir.path(), &guard);
+        assert_eq!(
+            fresh.get("a").await.unwrap().unwrap().expose_secret(),
+            "one"
+        );
+        assert_eq!(
+            fresh.get("b").await.unwrap().unwrap().expose_secret(),
+            "two"
+        );
+    }
+
+    /// With the fake guard the data key does not depend on `guardKey`, so a format 1 file would
+    /// still open with another one. Format 2 binds it, and both header fields.
+    #[tokio::test]
+    async fn a_swapped_header_is_refused_and_the_file_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = Arc::new(FakeGuard::default());
+        let path = dir.path().join(SEALED_FILE);
+        vault(dir.path(), &guard)
+            .set("a", &secret("one"))
+            .await
+            .unwrap();
+        let original: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+
+        let other_guard_key = b64().encode(uuid::Uuid::new_v4().as_bytes());
+        // Same data key, wrapped differently: the fake guard unwraps it to the same bytes.
+        let mut padded = b64()
+            .decode(original["wrappedKey"].as_str().unwrap())
+            .unwrap();
+        padded.push(0);
+        for (field, value) in [
+            ("guardKey", other_guard_key),
+            ("wrappedKey", b64().encode(&padded)),
+        ] {
+            let mut file = original.clone();
+            file[field] = value.into();
+            std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+            let swapped = std::fs::read(&path).unwrap();
+            let v = vault(dir.path(), &guard);
+            let err = v.get("a").await.unwrap_err().to_string();
+            assert!(err.contains("damaged"), "{field}: {err}");
+            assert!(v.set("b", &secret("two")).await.is_err(), "{field}");
+            assert_eq!(std::fs::read(&path).unwrap(), swapped, "{field}");
+        }
     }
 
     #[tokio::test]

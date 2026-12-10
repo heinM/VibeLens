@@ -70,7 +70,8 @@ pub fn native_vault(config_dir: &Path) -> Result<(Arc<dyn SecretVault>, VaultBac
     let path = config_dir.join(sealed::SEALED_FILE);
     let opted_out = std::env::var(SECRETS_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("keychain"));
     // Once the file exists it is the store, also on a day the fingerprint reader is out of
-    // reach (lid closed): the system prompt then offers the login password.
+    // reach (lid closed): the system prompt then offers the login password. Only that vault
+    // removes the keychain bundle, so opting out leaves the keychain as it is.
     if !opted_out && (path.exists() || enclave::biometrics_available()) {
         let vault = SealedVault::new(
             path,
@@ -261,6 +262,15 @@ impl BundledVault {
     /// Every secret in the bundle, for [`SealedVault`] to take over. Reads the keychain.
     pub(crate) async fn export(&self) -> Result<HashMap<String, String>> {
         Ok(std::mem::take(&mut self.read().await?.0))
+    }
+
+    /// Deletes the bundle item, for [`SealedVault`] once it holds the secrets. A missing item is
+    /// not an error.
+    pub(crate) async fn remove_bundle(&self) -> Result<()> {
+        let mut cache = self.cache.lock().await;
+        self.items.delete(vault_keys::BUNDLE).await?;
+        *cache = None;
+        Ok(())
     }
 
     async fn write(&self, bundle: &Bundle) -> Result<()> {

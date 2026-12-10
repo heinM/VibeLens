@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           name="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}"
-          curl --proto '=https' --tlsv1.2 -fsSLO \
+          curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO \
             "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
           echo "${CARGO_AUDIT_SHA256}  ${name}.tgz" | sha256sum --check --strict
           tar -xzf "${name}.tgz"
@@ -60,7 +60,7 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - run: npm audit --audit-level=high
+      - run: npm audit --audit-level=moderate
 
   core-linux:
     name: Core · Linux (fmt, clippy, tests vs real Postgres + Valkey)

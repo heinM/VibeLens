@@ -8,7 +8,8 @@
 //! does, so a code another local process got hold of cannot be redeemed.
 //!
 //! * The token lives in memory only, shared by every connection that uses the same application
-//!   (a test and the connect after it open the browser once), until shortly before it expires.
+//!   and the same Redshift endpoint (a test and the connect after it open the browser once),
+//!   until shortly before it expires.
 //! * Sign-ins are serialised: the redirect port can be listened on by one at a time.
 //! * Neither the code nor the token is ever logged or put in an error.
 
@@ -21,6 +22,7 @@ use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use zeroize::Zeroizing;
 
 use super::engine::bounded;
 use crate::error::{CoreError, Result};
@@ -41,13 +43,16 @@ const MAX_TOKEN_RESPONSE: usize = 256 * 1024;
 /// Error text from Entra shown to the user is cut to this.
 const MAX_IDP_ERROR: usize = 1024;
 
-/// The Entra application to sign in to.
+/// The Entra application to sign in to, and the endpoint the token is for. The endpoint is
+/// part of the token cache's key, so a token is never handed to a host it was not got for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct EntraApp {
     pub tenant_id: String,
     pub client_id: String,
     pub scope: String,
     pub listen_port: u16,
+    pub host: String,
+    pub port: u16,
 }
 
 #[derive(Clone)]
@@ -56,7 +61,7 @@ struct Token {
     expires_at: Instant,
 }
 
-/// Tokens by (authority, application). Holding the lock is also what serialises sign-ins.
+/// Tokens by (authority, application and endpoint). Holding the lock is also what serialises sign-ins.
 fn tokens() -> &'static tokio::sync::Mutex<HashMap<(String, EntraApp), Token>> {
     static TOKENS: OnceLock<tokio::sync::Mutex<HashMap<(String, EntraApp), Token>>> =
         OnceLock::new();
@@ -123,14 +128,28 @@ async fn sign_in(
                 app.listen_port
             ))
         })?;
-    // Browsers may resolve `localhost` to the IPv6 loopback first. Best effort: not every
-    // machine has it.
-    let listener6 = TcpListener::bind(("::1", app.listen_port)).await.ok();
+    // Browsers may resolve `localhost` to the IPv6 loopback first, so another process
+    // listening there would get the code. A machine without IPv6 loopback goes on with IPv4.
+    let listener6 = match TcpListener::bind(("::1", app.listen_port)).await {
+        Ok(l) => Some(l),
+        Err(e) if ipv6_taken(&e) => {
+            return Err(auth_err(format!(
+                "cannot listen on localhost port {} for the Microsoft sign-in to come back to: \
+                 another application is listening on it (IPv6, [::1]). Close it or choose \
+                 another port",
+                app.listen_port
+            )));
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "no IPv6 loopback for the Microsoft sign-in");
+            None
+        }
+    };
 
     let redirect_uri = format!("http://localhost:{}{REDIRECT_PATH}", app.listen_port);
     let scope = format!("openid {}", app.scope.trim());
     let state = random_token();
-    let verifier = random_token();
+    let verifier = Zeroizing::new(random_token());
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(Sha256::digest(verifier.as_bytes()));
 
@@ -166,19 +185,25 @@ async fn sign_in(
     drop((listener, listener6));
 
     let token_url = format!("{authority}/{tenant}/oauth2/v2.0/token");
-    let form = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("grant_type", "authorization_code")
-        .append_pair("code", code.expose_secret())
-        .append_pair("client_id", app.client_id.trim())
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", &scope)
-        .append_pair("code_verifier", &verifier)
-        .finish();
+    // Holds the code and the verifier: wiped when reqwest drops the body. (Copies made in
+    // hyper's or rustls's buffers are out of reach.)
+    let form = Zeroizing::new(
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("code", code.expose_secret())
+            .append_pair("client_id", app.client_id.trim())
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("scope", &scope)
+            .append_pair("code_verifier", &verifier)
+            .finish()
+            .into_bytes(),
+    );
+    drop((code, verifier));
     let resp = http
         .post(&token_url)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("accept", "application/json")
-        .body(form)
+        .body(bytes::Bytes::from_owner(form))
         .send()
         .await
         // The request holds the code: report only what kind of failure it was.
@@ -195,8 +220,8 @@ async fn sign_in(
             ))
         })?;
     let status = resp.status();
-    let body = read_bounded(resp).await?;
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let body = Zeroizing::new(read_bounded(resp).await?);
+    let mut json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     if !status.is_success() {
         return Err(auth_err(format!(
             "Microsoft Entra refused the sign-in: {}",
@@ -207,18 +232,21 @@ async fn sign_in(
             .unwrap_or_else(|| format!("HTTP {}", status.as_u16()))
         )));
     }
-    let access = json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|t| !t.is_empty() && !t.contains('\0'))
-        .ok_or_else(|| auth_err("Microsoft Entra returned no access token"))?;
+    // Taken out of the JSON so that the only copy left is the `SecretString`.
+    let access = match json.get_mut("access_token") {
+        Some(serde_json::Value::String(t)) => std::mem::take(t),
+        _ => String::new(),
+    };
+    if access.is_empty() || access.contains('\0') {
+        return Err(auth_err("Microsoft Entra returned no access token"));
+    }
     // `expires_in` is a number, but some gateways quote it.
     let lifetime = json
         .get("expires_in")
         .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
         .unwrap_or(300);
     Ok(Token {
-        secret: SecretString::from(access.to_string()),
+        secret: SecretString::from(access),
         expires_at: Instant::now() + Duration::from_secs(lifetime),
     })
 }
@@ -236,6 +264,12 @@ async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>> {
         out.extend_from_slice(&chunk);
     }
     Ok(out)
+}
+
+/// Binding `[::1]` failed because something else listens there, as opposed to the machine
+/// having no IPv6 loopback (address not available, family not supported).
+fn ipv6_taken(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AddrInUse
 }
 
 /// `code: description`, bounded and on one line. Entra's descriptions name the problem
@@ -288,7 +322,7 @@ async fn serve(stream: &mut TcpStream, state: &str) -> Option<Result<SecretStrin
         respond(stream, 400, "Bad request", "The request could not be read.").await;
         return None;
     };
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     if path.trim_end_matches('/') != REDIRECT_PATH.trim_end_matches('/') {
         respond(stream, 404, "Not found", "Nothing here.").await;
         return None;
@@ -298,10 +332,12 @@ async fn serve(stream: &mut TcpStream, state: &str) -> Option<Result<SecretStrin
     } else {
         query.as_bytes()
     };
-    let params: HashMap<String, String> = url::form_urlencoded::parse(raw)
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+    // The values include the code: wiped on drop.
+    let params: HashMap<String, Zeroizing<String>> = url::form_urlencoded::parse(raw)
+        .map(|(k, v)| (k.into_owned(), Zeroizing::new(v.into_owned())))
         .collect();
-    if params.get("state").map(String::as_str) != Some(state) {
+    let param = |k: &str| params.get(k).map(|v| v.as_str());
+    if param("state") != Some(state) {
         respond(
             stream,
             400,
@@ -311,7 +347,7 @@ async fn serve(stream: &mut TcpStream, state: &str) -> Option<Result<SecretStrin
         .await;
         return None;
     }
-    if let Some(code) = params.get("code").filter(|c| !c.is_empty()) {
+    if let Some(code) = param("code").filter(|c| !c.is_empty()) {
         respond(
             stream,
             200,
@@ -319,7 +355,7 @@ async fn serve(stream: &mut TcpStream, state: &str) -> Option<Result<SecretStrin
             "VibeLens has your sign-in. You can close this tab.",
         )
         .await;
-        return Some(Ok(SecretString::from(code.clone())));
+        return Some(Ok(SecretString::from(code.to_string())));
     }
     respond(
         stream,
@@ -328,20 +364,20 @@ async fn serve(stream: &mut TcpStream, state: &str) -> Option<Result<SecretStrin
         "Microsoft Entra did not sign you in. VibeLens shows the reason.",
     )
     .await;
-    let reason = idp_error(
-        params.get("error").map(String::as_str),
-        params.get("error_description").map(String::as_str),
-    )
-    .unwrap_or_else(|| "no authorization code was returned".into());
+    let reason = idp_error(param("error"), param("error_description"))
+        .unwrap_or_else(|| "no authorization code was returned".into());
     Some(Err(auth_err(format!(
         "Microsoft Entra did not sign you in: {reason}"
     ))))
 }
 
-/// Method, request target and body of one HTTP/1.1 request, within the size limits.
-async fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
+/// Method, request target and body of one HTTP/1.1 request, within the size limits. The
+/// target and body can hold the authorization code, so they and the buffers are wiped on drop.
+async fn read_request(
+    stream: &mut TcpStream,
+) -> Option<(String, Zeroizing<String>, Zeroizing<Vec<u8>>)> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_HEAD + 4096));
+    let mut chunk = Zeroizing::new([0u8; 4096]);
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;
@@ -349,16 +385,16 @@ async fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>
         if buf.len() > MAX_REQUEST_HEAD {
             return None;
         }
-        match stream.read(&mut chunk).await {
+        match stream.read(&mut chunk[..]).await {
             Ok(0) | Err(_) => return None,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     };
-    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let head = Zeroizing::new(String::from_utf8_lossy(&buf[..head_end]).into_owned());
     let mut lines = head.split("\r\n");
     let mut request_line = lines.next()?.split(' ');
     let method = request_line.next()?.to_ascii_uppercase();
-    let target = request_line.next()?.to_string();
+    let target = Zeroizing::new(request_line.next()?.to_string());
     let length = lines
         .filter_map(|l| l.split_once(':'))
         .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
@@ -367,9 +403,13 @@ async fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>
     if length > MAX_REQUEST_BODY {
         return None;
     }
-    let mut body = buf[head_end..].to_vec();
+    // Sized up front: a reallocation would leave an unwiped copy behind.
+    let mut body = Zeroizing::new(Vec::with_capacity(
+        length.max(buf.len() - head_end) + chunk.len(),
+    ));
+    body.extend_from_slice(&buf[head_end..]);
     while body.len() < length {
-        match stream.read(&mut chunk).await {
+        match stream.read(&mut chunk[..]).await {
             Ok(0) | Err(_) => return None,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
         }
@@ -424,6 +464,8 @@ mod tests {
             client_id: "client-1".into(),
             scope: "api://client-1/jdbc_login".into(),
             listen_port,
+            host: "cluster.example.com".into(),
+            port: 5439,
         }
     }
 
@@ -441,9 +483,9 @@ mod tests {
                 let Some((_, target, body)) = read_request(&mut s).await else {
                     continue;
                 };
-                assert_eq!(target, "/tenant-1/oauth2/v2.0/token");
+                assert_eq!(target.as_str(), "/tenant-1/oauth2/v2.0/token");
                 seen2.lock().unwrap().push(
-                    url::form_urlencoded::parse(&body)
+                    url::form_urlencoded::parse(&body[..])
                         .map(|(k, v)| (k.into_owned(), v.into_owned()))
                         .collect(),
                 );
@@ -555,6 +597,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(*opens.lock().unwrap(), 2);
+
+        // The same application for another endpoint does not get this endpoint's token.
+        for (host, port_no) in [("other.example.com", 5439), ("cluster.example.com", 5440)] {
+            let mut elsewhere = app(port);
+            elsewhere.host = host.into();
+            elsewhere.port = port_no;
+            access_token(&elsewhere, &authority, &http(), &open)
+                .await
+                .unwrap();
+        }
+        assert_eq!(*opens.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn only_a_taken_ipv6_port_stops_the_sign_in() {
+        use std::io::{Error, ErrorKind};
+        assert!(ipv6_taken(&Error::from(ErrorKind::AddrInUse)));
+        assert!(!ipv6_taken(&Error::from(ErrorKind::AddrNotAvailable)));
+        assert!(!ipv6_taken(&Error::from(ErrorKind::Unsupported)));
+    }
+
+    /// Another process on `[::1]:<port>` would get the code from a browser that tries IPv6
+    /// first. Runs only where the machine has IPv6 loopback.
+    #[tokio::test]
+    async fn a_busy_ipv6_loopback_port_fails_the_sign_in() {
+        let Ok(busy6) = TcpListener::bind("[::1]:0").await else {
+            return;
+        };
+        let port = busy6.local_addr().unwrap().port();
+        let Ok(free4) = TcpListener::bind(("127.0.0.1", port)).await else {
+            return;
+        };
+        drop(free4);
+        let open: UrlOpener = Arc::new(|_| panic!("the browser must not open"));
+        let err = sign_in(
+            &app(port),
+            "http://127.0.0.1:1",
+            &http(),
+            &open,
+            SIGN_IN_WAIT,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&err, CoreError::Auth(m) if m.contains("IPv6")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

@@ -7,6 +7,12 @@
 //!
 //! Access control is "user presence": Touch ID or Apple Watch, with the login password as the
 //! system's own fallback (lid closed, wet finger, too many failed tries).
+//!
+//! The blob in the file is not trusted to carry that access control: a process running as the
+//! user could write a file whose key it made without it. Security.framework has no public call
+//! that reads the flags back from a restored key (the key's `kSecAttrAccessControl` is opaque),
+//! so [`SecureEnclave::unwrap`] tests the key instead: it first tries to use it with a context
+//! that may not interact with the user, and refuses the file if that works.
 
 use std::ffi::c_void;
 use std::ptr;
@@ -88,9 +94,91 @@ fn describe(e: &CFError) -> String {
     format!("{} ({} {})", e.description(), e.domain(), e.code())
 }
 
+/// `LAErrorDomain`.
+const LA_ERROR_DOMAIN: &str = "com.apple.LocalAuthentication";
+/// `NSOSStatusErrorDomain`, where Security.framework reports `OSStatus` codes.
+const OSSTATUS_DOMAIN: &str = "NSOSStatusErrorDomain";
+
 fn is_cancel(e: &CFError) -> bool {
-    // LAErrorUserCancel, LAErrorSystemCancel, LAErrorAppCancel, errSecUserCanceled.
-    matches!(e.code(), -2 | -4 | -9 | -128)
+    is_cancel_code(&e.domain().to_string(), e.code())
+}
+
+/// The codes alone are not enough: -2, -4 and -9 mean other things in other domains.
+fn is_cancel_code(domain: &str, code: isize) -> bool {
+    match domain {
+        // LAErrorUserCancel, LAErrorSystemCancel, LAErrorAppCancel.
+        LA_ERROR_DOMAIN => matches!(code, -2 | -4 | -9),
+        // errSecUserCanceled.
+        OSSTATUS_DOMAIN => code == -128,
+        _ => false,
+    }
+}
+
+/// Turns a stored blob back into the Secure Enclave key, bound to `context` for any prompt.
+fn restore(blob: &[u8], context: &AnyObject) -> std::result::Result<SecKey, UnlockError> {
+    // Get rule on neither: `CFData::from_buffer` and `CFMutableDictionary::new` are Create
+    // calls whose wrappers release them on drop.
+    let blob = CFData::from_buffer(blob);
+    let mut attributes = CFMutableDictionary::<*const c_void, *const c_void>::new();
+    // SAFETY: the statics are Security.framework constants; every value outlives the call
+    // below, and the dictionary retains what it is given.
+    unsafe {
+        attributes.set(
+            kSecAttrKeyType.to_void(),
+            kSecAttrKeyTypeECSECPrimeRandom.to_void(),
+        );
+        attributes.set(
+            kSecAttrKeyClass.to_void(),
+            kSecAttrKeyClassPrivate.to_void(),
+        );
+        attributes.set(
+            kSecAttrTokenID.to_void(),
+            kSecAttrTokenIDSecureEnclave.to_void(),
+        );
+        attributes.set(
+            kSecUseAuthenticationContext.to_void(),
+            (context as *const AnyObject).cast::<c_void>(),
+        );
+    }
+    let token_oid = CFString::new(TOKEN_OID);
+    attributes.set(token_oid.to_void(), blob.to_void());
+
+    let mut error: CFErrorRef = ptr::null_mut();
+    // SAFETY: a valid (empty) CFData, a valid dictionary and an out-pointer for the error.
+    // The result and the error follow the create rule.
+    unsafe {
+        let raw = SecKeyCreateWithData(
+            CFData::from_buffer(&[]).as_concrete_TypeRef(),
+            attributes.as_concrete_TypeRef().cast_const(),
+            &mut error,
+        );
+        if raw.is_null() {
+            let why = if error.is_null() {
+                "the key could not be restored".to_string()
+            } else {
+                describe(&CFError::wrap_under_create_rule(error))
+            };
+            return Err(UnlockError::Failed(why));
+        }
+        Ok(SecKey::wrap_under_create_rule(raw))
+    }
+}
+
+/// Whether the key in `wrapped` unwraps the data key without the user: tried with a context
+/// that may not show a prompt. A key made with user presence fails here (interaction not
+/// allowed); one made without it succeeds, and then the file was not made by this app.
+fn usable_without_user(wrapped: &Wrapped) -> std::result::Result<bool, UnlockError> {
+    let quiet = la_context()
+        .ok_or_else(|| UnlockError::Failed("LocalAuthentication is not available".into()))?;
+    // SAFETY: `-setInteractionNotAllowed:` (macOS 10.11+) takes a BOOL and returns nothing.
+    unsafe {
+        let _: () = msg_send![&*quiet, setInteractionNotAllowed: true];
+    }
+    let key = restore(&wrapped.guard_key, &quiet)?;
+    Ok(key
+        .decrypt_data(ALGORITHM, &wrapped.wrapped_key)
+        .map(Zeroizing::new)
+        .is_ok())
 }
 
 impl KeyGuard for SecureEnclave {
@@ -148,50 +236,14 @@ impl KeyGuard for SecureEnclave {
             }
         }
 
-        let blob = CFData::from_buffer(&wrapped.guard_key);
-        let mut attributes = CFMutableDictionary::<*const c_void, *const c_void>::new();
-        // SAFETY: the statics are Security.framework constants; every value outlives the call
-        // below, and the dictionary retains what it is given.
-        unsafe {
-            attributes.set(
-                kSecAttrKeyType.to_void(),
-                kSecAttrKeyTypeECSECPrimeRandom.to_void(),
-            );
-            attributes.set(
-                kSecAttrKeyClass.to_void(),
-                kSecAttrKeyClassPrivate.to_void(),
-            );
-            attributes.set(
-                kSecAttrTokenID.to_void(),
-                kSecAttrTokenIDSecureEnclave.to_void(),
-            );
-            attributes.set(
-                kSecUseAuthenticationContext.to_void(),
-                Retained::as_ptr(&context).cast::<c_void>(),
-            );
+        // Refused before any prompt. The expected outcome is that the quiet attempt fails
+        // (interaction not allowed) and the real attempt below shows the prompt.
+        if self.user_presence && usable_without_user(wrapped)? {
+            return Err(UnlockError::Failed(
+                "its key does not need Touch ID, so VibeLens did not make it".into(),
+            ));
         }
-        let token_oid = CFString::new(TOKEN_OID);
-        attributes.set(token_oid.to_void(), blob.to_void());
-
-        let mut error: CFErrorRef = ptr::null_mut();
-        // SAFETY: a valid (empty) CFData, a valid dictionary and an out-pointer for the error.
-        // The result follows the create rule.
-        let key = unsafe {
-            let raw = SecKeyCreateWithData(
-                CFData::from_buffer(&[]).as_concrete_TypeRef(),
-                attributes.as_concrete_TypeRef().cast_const(),
-                &mut error,
-            );
-            if raw.is_null() {
-                let why = if error.is_null() {
-                    "the key could not be restored".to_string()
-                } else {
-                    describe(&CFError::wrap_under_create_rule(error))
-                };
-                return Err(UnlockError::Failed(why));
-            }
-            SecKey::wrap_under_create_rule(raw)
-        };
+        let key = restore(&wrapped.guard_key, &context)?;
 
         // This is where the Touch ID prompt appears.
         key.decrypt_data(ALGORITHM, &wrapped.wrapped_key)
@@ -231,6 +283,7 @@ mod tests {
                 .any(|w| w == data_key)
         );
         let again = guard.unwrap(&wrapped).expect("unwrap");
+        assert!(usable_without_user(&wrapped).expect("probe"));
         assert_eq!(again.as_slice(), data_key);
 
         let other = guard.wrap_new(&data_key).unwrap();
@@ -251,5 +304,38 @@ mod tests {
         }
         let wrapped = SecureEnclave::default().wrap_new(&[1u8; 32]).unwrap();
         assert!(!wrapped.guard_key.is_empty());
+        // Neither does the check that it needs the user, which must say that it does.
+        assert!(!usable_without_user(&wrapped).expect("probe"));
+    }
+
+    /// A file whose key was made without user presence (what another process running as the
+    /// user could write) is refused before any prompt.
+    #[test]
+    fn a_key_that_does_not_need_the_user_is_refused() {
+        if !biometrics_available() {
+            crate::test_services::skip("secure-enclave", "no Touch ID on this machine");
+            return;
+        }
+        let foreign = SecureEnclave {
+            user_presence: false,
+        }
+        .wrap_new(&[3u8; 32])
+        .unwrap();
+        match SecureEnclave::default().unwrap(&foreign) {
+            Err(UnlockError::Failed(why)) => assert!(why.contains("Touch ID"), "{why}"),
+            other => panic!("not refused: {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn only_local_authentication_codes_count_as_a_cancel() {
+        for code in [-2, -4, -9] {
+            assert!(is_cancel_code(LA_ERROR_DOMAIN, code));
+            assert!(!is_cancel_code(OSSTATUS_DOMAIN, code));
+            assert!(!is_cancel_code("com.example.Other", code));
+        }
+        assert!(is_cancel_code(OSSTATUS_DOMAIN, -128));
+        assert!(!is_cancel_code(LA_ERROR_DOMAIN, -128));
+        assert!(!is_cancel_code(LA_ERROR_DOMAIN, -1));
     }
 }

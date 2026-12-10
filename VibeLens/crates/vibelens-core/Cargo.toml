@@ -40,6 +40,8 @@ aws-smithy-runtime-api = "1.19.2"
 # AES-256-GCM for the Touch ID secrets file (vault::sealed). The same build rustls already uses.
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.23.1"
+# A request body that is wiped when reqwest drops it (redshift::entra; already in the lockfile).
+bytes = "1.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
 datafusion = { version = "54", optional = true }
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }

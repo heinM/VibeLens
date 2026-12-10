@@ -48,8 +48,8 @@ pub fn validate_options(o: &RedshiftOptions) -> Result<()> {
             if let Some(url) = p.health_url.as_deref().filter(|u| !u.trim().is_empty()) {
                 proxy_health_url_ok(url)?;
             }
-            if p.ca_cert_path.as_deref().is_some_and(|c| c.contains('\0')) {
-                return invalid("the CA certificate path is not valid");
+            if let Some(path) = p.ca_cert_path.as_deref().filter(|c| !c.trim().is_empty()) {
+                ca_cert_path_ok(path)?;
             }
         }
         return Ok(());
@@ -87,6 +87,16 @@ pub fn validate_options(o: &RedshiftOptions) -> Result<()> {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+/// The pg-proxy CA bundle: an absolute path, so what is read never depends on the app's
+/// working directory. Whether the file exists is checked when it is loaded.
+pub fn ca_cert_path_ok(s: &str) -> Result<()> {
+    let s = s.trim();
+    if s.contains('\0') || !std::path::Path::new(s).is_absolute() {
+        return invalid("the CA certificate path must be a full path to a PEM file");
     }
     Ok(())
 }
@@ -670,6 +680,35 @@ mod tests {
             "http://u:p@pgproxy:8080",
         ] {
             assert!(proxy(bad).is_err(), "{bad}");
+        }
+        let ca = |path: Option<&str>| {
+            set!(
+                pgproxy,
+                Some(crate::model::RedshiftProxyOptions {
+                    token_login: true,
+                    health_url: None,
+                    ca_cert_path: path.map(str::to_string),
+                })
+            )
+        };
+        assert!(ca(None).is_ok());
+        assert!(ca(Some("  ")).is_ok(), "blank is no CA bundle");
+        assert!(
+            ca(Some(if cfg!(windows) {
+                r"C:\certs\ca.pem"
+            } else {
+                "/etc/ssl/ca.pem"
+            }))
+            .is_ok()
+        );
+        for bad in [
+            "ca.pem",
+            "./ca.pem",
+            "../ca.pem",
+            "certs/ca.pem",
+            "/etc/ca\0.pem",
+        ] {
+            assert!(ca(Some(bad)).is_err(), "{bad:?}");
         }
         for tenant in ["", "a/b", "a b", "..", "x?y=1"] {
             assert!(set!(tenant_id, tenant.to_string()).is_err(), "{tenant}");

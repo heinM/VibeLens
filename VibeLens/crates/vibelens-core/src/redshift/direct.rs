@@ -106,6 +106,8 @@ impl Direct {
                 client_id: client_id.trim().to_string(),
                 scope: scope.trim().to_string(),
                 listen_port: *listen_port,
+                host: host.trim().to_ascii_lowercase(),
+                port: *port,
             },
             authority: entra::AUTHORITY.to_string(),
             proxy: pgproxy.clone(),
@@ -126,6 +128,8 @@ impl Direct {
         self.authority = authority;
         self.host = addr.ip().to_string();
         self.port = addr.port();
+        self.app.host = self.host.clone();
+        self.app.port = self.port;
         self.tls = None;
         self
     }
