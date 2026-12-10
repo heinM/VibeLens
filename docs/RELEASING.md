@@ -34,7 +34,7 @@ Builds are **unsigned until you add the signing secrets** (§5, §6). They work,
 
 | Platform | Artifacts (Tauri v2) | Signing that matters | Without signing, users see |
 |---|---|---|---|
-| macOS (Apple Silicon + Intel) | `VibeLens_X.Y.Z_universal.dmg` (and the `.app` inside) | Developer ID Application + notarisation | "Apple could not verify 'VibeLens' is free of malware". On macOS 15+ the right-click-Open bypass is gone; users must go to System Settings → Privacy & Security → **Open Anyway**. |
+| macOS (Apple Silicon + Intel) | `VibeLens_X.Y.Z_universal.dmg` for any Mac, and `VibeLens_X.Y.Z_aarch64.dmg` for Apple Silicon only at about half the size (each with the `.app` inside) | Developer ID Application + notarisation | "Apple could not verify 'VibeLens' is free of malware". On macOS 15+ the right-click-Open bypass is gone; users must go to System Settings → Privacy & Security → **Open Anyway**. |
 | Windows 10/11 x64 | `VibeLens_X.Y.Z_x64-setup.exe` (NSIS), `VibeLens_X.Y.Z_x64_en-US.msi` | Authenticode (OV or EV) | SmartScreen "Windows protected your PC" → More info → Run anyway. **Windows 11 Smart App Control blocks unsigned apps outright**, and users can only turn SAC off entirely. |
 | Linux x64 | Stable: `.AppImage`, `.deb`, `.rpm`; prerelease: `.AppImage`, `.deb` | none expected; publish SHA-256 checksums | nothing (but secrets are memory-only on Linux, see README) |
 
@@ -170,7 +170,7 @@ xcrun stapler staple "$DMG"
 ### 5.4 Things that will bite
 - **Keychain prompts after the first signed release.** macOS ties keychain item access to the app's code signature. Testers moving from an unsigned or ad-hoc build to the Developer ID build get "VibeLens wants to use your confidential information stored in…" once, because all secrets share one keychain item. **Always Allow** fixes it. Say so in the release notes. After that, stay on the same Team ID forever.
 - **Minimum macOS is 11.0** (`bundle.macOS.minimumSystemVersion`), but the real floor is **Safari 16.4's WebKit**. Big Sur and Monterey users must have updated Safari. Older engines show the in-app "needs a newer system WebKit" screen rather than a blank window.
-- **Universal vs per-arch.** Universal is one download that works everywhere at about 2× the binary size. Fine for now.
+- **Universal vs per-arch.** Universal is one download that works everywhere at about 2× the binary size. The release workflow builds it and an Apple Silicon-only DMG next to it; locally, `npm run tauri build -- --target aarch64-apple-darwin` gives the smaller one.
 - **macOS 26 icons.** Without a Liquid Glass (Icon Composer) icon, Tahoe draws the classic icon inside a system squircle. Acceptable, not beautiful.
 
 ### 5.5 Ad-hoc signing (free stopgap)
@@ -267,7 +267,7 @@ The updater signature is **separate from** Apple/Microsoft code signing. You nee
 ## 9. CI: `.github/workflows/release.yml`
 
 Already in the repo. It is started by hand on a tag (`gh workflow run release.yml --ref vX.Y.Z`, or Actions → Release → Run workflow and pick the tag); pushing a tag does not start it. It:
-- builds macOS universal, Windows x64 and Linux x64 in parallel;
+- builds macOS universal, macOS Apple Silicon, Windows x64 and Linux x64 in parallel;
 - fetches the RDS CA bundle;
 - signs and notarises **only if the secrets exist**;
 - creates a **draft** release with all installers attached.
@@ -325,7 +325,7 @@ Treat these secrets as production credentials:
 ☐ Version bumped in 4 files, CHANGELOG updated, tag pushed
 ☐ CI green on the release commit (ci.yml)
 ☐ Manual test plan: P0 all pass, P1 failures listed in notes, results sheet attached
-☐ release.yml draft created; artifacts: dmg, setup.exe, msi, AppImage, deb, rpm (+ .sig, latest.json once updater is on)
+☐ release.yml draft created; artifacts: universal dmg, aarch64 dmg, setup.exe, msi, AppImage, deb, rpm (+ .sig, latest.json once updater is on)
 ☐ macOS: spctl accepted (app + dmg), stapler validate OK, tested from a browser download
 ☐ Windows: Get-AuthenticodeSignature Valid (or unsigned → instructions in notes), installed + uninstalled cleanly
 ☐ Keychain/Credential Manager: existing profiles still unlock after upgrade
