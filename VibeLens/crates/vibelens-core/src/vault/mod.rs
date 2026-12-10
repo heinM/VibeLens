@@ -18,9 +18,13 @@
 //!   signature, so one item per secret means one prompt per secret. All secrets therefore live
 //!   as JSON in the single item [`vault_keys::BUNDLE`], read once per process. Windows stays on
 //!   plain [`KeychainVault`]: Credential Manager never prompts and caps a blob at 2560 bytes.
+//! - [`SealedVault`]: what a Mac with Touch ID uses. The login keychain can only ask for the
+//!   login password, so the secrets are in an encrypted file whose key a Secure Enclave key
+//!   protects, and Touch ID unlocks it once per launch. See [`sealed`].
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -32,14 +36,56 @@ use crate::error::{CoreError, Result};
 use crate::model::vault_keys;
 use crate::ports::SecretVault;
 
-/// The OS vault for this platform. Errors on platforms without a native backend.
-pub fn native_vault() -> Result<Arc<dyn SecretVault>> {
-    let vault = KeychainVault::new()?;
-    if cfg!(target_os = "macos") {
-        Ok(Arc::new(BundledVault::new(vault)))
-    } else {
-        Ok(Arc::new(vault))
+#[cfg(target_os = "macos")]
+pub mod enclave;
+pub mod sealed;
+
+pub use sealed::SealedVault;
+
+/// Set to `keychain` to keep secrets in the login keychain on a Mac that has Touch ID.
+pub const SECRETS_ENV: &str = "VIBELENS_SECRETS";
+
+/// Which store [`native_vault`] chose. Shown in the About section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultBackend {
+    Keychain,
+    TouchId,
+}
+
+impl VaultBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Keychain => "keychain",
+            Self::TouchId => "touchId",
+        }
     }
+}
+
+/// The OS vault for this platform. Errors on platforms without a native backend.
+///
+/// `config_dir` is where a Mac with Touch ID keeps its encrypted secrets file.
+#[cfg(target_os = "macos")]
+pub fn native_vault(config_dir: &Path) -> Result<(Arc<dyn SecretVault>, VaultBackend)> {
+    let keychain = BundledVault::new(KeychainVault::new()?);
+    let path = config_dir.join(sealed::SEALED_FILE);
+    let opted_out = std::env::var(SECRETS_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("keychain"));
+    // Once the file exists it is the store, also on a day the fingerprint reader is out of
+    // reach (lid closed): the system prompt then offers the login password. Only that vault
+    // removes the keychain bundle, so opting out leaves the keychain as it is.
+    if !opted_out && (path.exists() || enclave::biometrics_available()) {
+        let vault = SealedVault::new(
+            path,
+            Arc::new(enclave::SecureEnclave::default()),
+            Some(keychain),
+        );
+        return Ok((Arc::new(vault), VaultBackend::TouchId));
+    }
+    Ok((Arc::new(keychain), VaultBackend::Keychain))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn native_vault(_config_dir: &Path) -> Result<(Arc<dyn SecretVault>, VaultBackend)> {
+    Ok((Arc::new(KeychainVault::new()?), VaultBackend::Keychain))
 }
 
 /// OS keychain backed vault (macOS Keychain / Windows Credential Manager).
@@ -211,6 +257,20 @@ impl BundledVault {
         serde_json::from_str(json.expose_secret())
             .map(Bundle)
             .map_err(|_| CoreError::Vault("stored secrets have an unexpected format".into()))
+    }
+
+    /// Every secret in the bundle, for [`SealedVault`] to take over. Reads the keychain.
+    pub(crate) async fn export(&self) -> Result<HashMap<String, String>> {
+        Ok(std::mem::take(&mut self.read().await?.0))
+    }
+
+    /// Deletes the bundle item, for [`SealedVault`] once it holds the secrets. A missing item is
+    /// not an error.
+    pub(crate) async fn remove_bundle(&self) -> Result<()> {
+        let mut cache = self.cache.lock().await;
+        self.items.delete(vault_keys::BUNDLE).await?;
+        *cache = None;
+        Ok(())
     }
 
     async fn write(&self, bundle: &Bundle) -> Result<()> {

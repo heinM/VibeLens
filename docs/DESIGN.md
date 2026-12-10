@@ -81,6 +81,7 @@
 * Streaming: `pg_execute` and `agent_start_turn` take a `Channel`. They return an id immediately; the stream's last event is always terminal (`finished`/`failed`, `turnFinished`/`failed`).
 * Cell encoding: see `model/query.rs::Cell`. Binary is `{ "$bytes": base64, "len": n }`.
 * Oversized values: a Postgres or Iceberg value over 1 MiB (`MAX_CELL_BYTES`) is not decoded in full. Its cell is `{ "$truncated": { "kind", "bytes", "preview" } }`: the size of the whole value and its start. The marker is not the value. The UI shows the start with a label; the table editor refuses to edit it, to write it in `UPDATE`/`INSERT`, to use it in a `WHERE` (row lookup, quick filter, paging position) and to duplicate its row; copies and CSV/JSON/Markdown exports carry a note in its place and say so; SQL-INSERT exports stop with an error. This lowers peak memory by removing the copies made after the driver has read the row; it does not bound it, because the driver still receives the whole row, a result may hold many values just under the limit, and the UI keeps every page. Not covered: fetching the full value on demand, Athena results, and the elements of Valkey collections (Valkey strings are already cut at 1 MiB on the server).
+* Masked personal data: on a connection whose `piiMasking` is `mask` (the default, also for profiles saved before the field existed), a value that looks like personal data arrives as `{ "$masked": { "kind", "hint" } }`, at the top of a cell or as a leaf inside JSON. Like `$truncated`, the marker is not the value: the grid, cell viewer and JSON view show a chip, copies and exports carry `‹masked›`, SQL-INSERT exports stop with an error, and the table editor refuses to edit, filter on, page by or write it, and keeps a row whose primary key is masked read-only. See §6a.
 * Secrets: UI → Rust only, and straight into the keychain. **No command ever returns a secret.**
 
 ---
@@ -114,8 +115,10 @@
 | What | Where | Persisted? |
 |---|---|---|
 | Profiles (no secrets) | `<app_config_dir>/profiles.json` (0600) | yes |
+| Masking audit (turned off / on, no data) | `<app_config_dir>/audit.jsonl` (0600, append-only) | yes |
 | Provider configs (no keys) | `<app_config_dir>/providers.json` | yes |
 | Passwords, SSH secrets, LLM API keys | macOS Keychain (one item, `vault-bundle`) / Windows Credential Manager (one entry per secret), service `com.heinvandermerwe.vibelens` | yes (OS-encrypted); cached in process memory after the first read on macOS |
+| The same, on a Mac with Touch ID | `secrets.sealed` in the config directory (`vault::sealed`): AES-256-GCM under a random data key, which is wrapped by a Secure Enclave key that needs Touch ID (login password as the system's fallback). The keychain is not used, because its prompt can only take the login password and returns for every build that is not Developer ID signed. The keychain's secrets are copied in when the file is first made, and the keychain copy is removed once a write of the file has been read back and decrypted in the same session (never with `VIBELENS_SECRETS=keychain`, which keeps the keychain). The guard key and wrapped data key are bound into the encryption (format 2), and a key that unlocks without Touch ID is refused; a process running as the user can still replace the whole file, but not with one that opens without the prompt. | yes; one unlock per launch, then cached in process memory. Bound to this Mac: the file is useless elsewhere, and a new Mac means saving the passwords again |
 | SSO access/refresh token | `~/.aws/sso/cache/*.json` | **yes, plaintext JSON, like the AWS CLI** |
 | IAM DB tokens, Secrets Manager values | process memory (`SecretString`) | no |
 | Worksheets | `~/Documents/VibeLens/` (override: `VIBELENS_WORKSPACE`) | yes |
@@ -134,7 +137,22 @@ On Linux (dev/CI) there is no keychain backend. The app falls back to an in-memo
 
 **Independent review (2026-10-31):** a separate reviewer probed the build and found a CR-terminated-comment bypass (critical), connection reuse after a cancelled run (high), `dblink` under READ ONLY (high), quoted `EXPLAIN ("analyze")` (medium), `EVAL_RO` (medium), and value leakage via error text under schemaOnly (medium), plus minor items. All were fixed with regression tests; see the git history for this date.
 
+**Personal-data masking** (§6a) is enforced in Rust from the stored profile; it is a guard against accidental exposure, not access control.
+
 **Not in V1:** audit log export, SSO/IdP-backed licence enforcement, MDM-managed config, SSM Session Manager tunnels (see §8).
+
+---
+
+## 6a. Personal-data masking
+
+`crates/vibelens-core/src/masking/`. On by default per connection (`ConnectionProfile.piiMasking`: `mask` | `off`, an enum whose default and unknown value is `mask`). Excluded from `connection_signature`, so toggling it keeps live pools.
+
+* **Where.** Applied before values cross IPC or reach the model, always from the profile Rust loaded: the shared forwarder of `pg_execute`, `my_execute`, `rs_execute` and `ice_execute` (`commands/stream.rs`), `vk_get_value` and `vk_command`, and the agent's `AppToolBackend` (`run_sql`, `valkey_get`, `valkey_command`). Everything in the webview (grid, cell viewer, JSON view, copy, export, the agent's "last result") reads the masked buffer. The system prompt and `list_connections` tell the model that masked values are placeholders.
+* **Detection only escalates.** A column whose *name* says it holds personal data masks every non-null value: names are split into word tokens (snake, camel, digits), the personal-data word must be the head of the name (`customer_email`, `phone_home`, `password_hash`; not `address_id`, `email_sent_at`, `token_type`), a flag prefix vetoes (`is_`, `has_`, `no_`, `num_`), a bare `name` or `id` never counts, and a boolean or (except for birth dates) temporal type vetoes. In every other column each value is checked on its own, including inside text and JSON (depth 32, 100 000 nodes; larger is masked whole): e-mail, `+` phone, IP (not loopback), card (issuer prefix, length, Luhn), IBAN (country length, mod 97), South African ID (date, citizenship, Luhn), dashed US SSN (reserved ranges excluded), JWT, vendor-prefixed keys, private keys, password hashes. Digit-only patterns are skipped in identifier columns (`id`, `*_id`, `version`…). Regexes are compiled once and gated by byte checks; about 4.6 M cells/s (release build, 8 mixed columns).
+* **Exempt: catalog reads.** A single `SELECT` whose every relation is on a short allow-list of role, privilege and structure catalogs (no row data or statement text) and whose every function is allow-listed, or MySQL `SHOW GRANTS|DATABASES|TABLES|…`, is not value-masked, so the Roles & access tab keeps role names that are e-mail addresses. Credential column names are still masked there. The agent never gets this exemption.
+* **Errors.** `Failed` events and agent/Valkey errors lose the values they quote (`Key (…)=(…)`, `Failing row contains (…)`, `invalid input syntax …: "…"`, MySQL `Duplicate entry '…'`, DataFusion `Cannot cast string '…'`), then every strong pattern.
+* **Turning it off.** `save_profile` refuses `mask → off` without `confirmed` (`confirm_required`; the UI asks for the connection name), and appends `{ts, action, profileId, profileName}` to `<config_dir>/audit.jsonl` (0600) before storing the profile, for off and for on. Imports are always saved masked.
+* **Limits.** Not access control: the server filters, joins and sorts on real values. Name-only kinds (person names, street addresses, undashed numbers) are missed under aliases. Valkey key names, schema metadata (defaults, comments, partition bounds) and SQL text in history are not masked. No session reveal: turning masking off is the only override.
 
 ---
 

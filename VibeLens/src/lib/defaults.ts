@@ -51,6 +51,7 @@ export function newProfile(engine: EngineKind): ConnectionProfile {
     tunnel: null,
     environment: "dev",
     aiDataAccess: "schemaOnly",
+    piiMasking: "mask",
     color: null,
     pg: { connectTimeoutSecs: 30, statementTimeoutMs: null, idleDisconnectSecs: 300, maxPoolSize: 4, applicationName: "VibeLens", pgproxy: null },
     valkey: { cluster: false, keyDelimiter: ":", scanCount: 500, connectTimeoutSecs: 15, idleDisconnectSecs: 300 },

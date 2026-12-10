@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
-import { AlertCircle, AlignLeft, ChevronDown, Gauge, ListVideo, Lock, LockOpen, Play, Save, Sparkles, Square, X, Zap } from "lucide-react";
+import { AlertCircle, AlignLeft, ChevronDown, Gauge, ListVideo, Lock, LockOpen, Play, RefreshCw, Save, Sparkles, Square, X, Zap } from "lucide-react";
 import { api, asError } from "../../ipc/commands";
 import type { ErrorPayload } from "../../ipc/types";
 import { selectAiEnabled, useUIStore } from "../../store/useUIStore";
@@ -49,12 +49,14 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
   const runner = useQueryRunner();
   const updateTab = useWorkspaceStore((s) => s.updateTab);
   const saveTab = useWorkspaceStore((s) => s.saveTab);
+  const syncTab = useWorkspaceStore((s) => s.syncTab);
   const aiEnabled = useUIStore(selectAiEnabled);
 
   const [readOnly, setReadOnly] = useState(false);
   const [localError, setLocalError] = useState<ErrorPayload | null>(null);
   const [pending, setPending] = useState<{ sql: string; message: string; readOnly?: boolean } | null>(null);
   const [saveOpen, setSaveOpen] = useState(false);
+  const [syncConfirm, setSyncConfirm] = useState(false);
   const [notice, setNotice] = useState<{ text: string; tone: "info" | "error" } | null>(null);
   const [menu, setMenu] = useState<{ kind: "run" | "explain"; anchor: HTMLElement } | null>(null);
   const [gate, setGate] = useState<ExplainGate>({ state: "checking" });
@@ -194,6 +196,16 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
       }
     } else setSaveOpen(true);
   }, [tab.path, tab.id, saveTab, qc]);
+
+  /** Reloads the worksheet from its file on disk. Unsaved edits are only discarded after the user confirms. */
+  const doSync = useCallback(async () => {
+    try {
+      const changed = await syncTab(tab.id);
+      setNotice({ tone: "info", text: changed ? "Reloaded from disk." : "Already up to date with the file on disk." });
+    } catch (e) {
+      setLocalError(asError(e));
+    }
+  }, [syncTab, tab.id]);
 
   const format = useCallback(() => {
     const out = controlsRef.current?.format();
@@ -415,6 +427,17 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
           <Button size="sm" variant="ghost" onClick={format} title={`Format SQL (${MOD === "⌘" ? "⇧⌥F" : "Shift+Alt+F"}). Formats the selection if there is one.`} aria-label="Format SQL">
             <AlignLeft className="size-3.5" /> <span className="hidden @[1040px]:inline">Format</span>
           </Button>
+          {tab.path && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => (tab.dirty ? setSyncConfirm(true) : void doSync())}
+              title="Sync: reload this worksheet from the file on disk"
+              aria-label="Sync from disk"
+            >
+              <RefreshCw className="size-3.5" /> <span className="hidden @[1040px]:inline">Sync</span>
+            </Button>
+          )}
           <Button size="sm" variant="ghost" onClick={() => void save()} title={`Save (${MOD}+S)`} aria-label="Save worksheet">
             <Save className="size-3.5" /> <span className="hidden @[1040px]:inline">{tab.path ? "Save" : "Save as…"}</span>
           </Button>
@@ -493,6 +516,18 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
             <pre className="selectable max-h-40 overflow-auto rounded-md border border-border bg-bg p-2 font-mono text-[12px]">{pending?.sql.trim().slice(0, 2000)}</pre>
           </>
         }
+      />
+      <ConfirmDialog
+        open={syncConfirm}
+        title="Discard unsaved changes?"
+        danger
+        confirmText="Reload from disk"
+        onCancel={() => setSyncConfirm(false)}
+        onConfirm={() => {
+          setSyncConfirm(false);
+          void doSync();
+        }}
+        body={<p>This worksheet has edits that are not saved. Reloading replaces them with the current contents of {tab.path}.</p>}
       />
       <SaveAsDialog
         open={saveOpen}

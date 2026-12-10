@@ -20,7 +20,7 @@ export const WORKSPACE_PERSIST_VERSION = 1;
 export const MAX_PERSISTED_TEXT_BYTES = 1024 * 1024;
 export const MAX_PERSISTED_TABS = 200;
 const MAX_FIELD_CHARS = 4096;
-const KINDS: readonly TabKind[] = ["sql", "valkey", "table", "erd", "icetable"];
+const KINDS: readonly TabKind[] = ["sql", "valkey", "table", "erd", "icetable", "access"];
 
 export interface PersistedTab {
   id: string;

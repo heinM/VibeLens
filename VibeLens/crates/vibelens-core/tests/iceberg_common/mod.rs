@@ -96,6 +96,7 @@ pub fn base_profile(id: &str, options: IcebergOptions) -> ConnectionProfile {
         tunnel: None,
         environment: Environment::Dev,
         ai_data_access: AiDataAccess::SchemaOnly,
+        pii_masking: Default::default(),
         color: None,
         pg: PgOptions::default(),
         valkey: ValkeyOptions::default(),

@@ -12,7 +12,7 @@
 //  * The only free-form SQL is the user's "raw WHERE" text, which `validateRawWhere` fences in (no `;`,
 //    balanced quotes / parentheses / comments) and which is only ever used in read-only SELECTs.
 import type { Cell, ObjectKind } from "../../ipc/types";
-import { findTruncated, formatBytes, hasInexactNumber, isBytesCell, isTruncatedCell, NUMERIC_STRING, type BytesCell } from "../grid/cellFormat";
+import { findMasked, findTruncated, formatBytes, hasInexactNumber, isBytesCell, isTruncatedCell, NUMERIC_STRING, type BytesCell } from "../grid/cellFormat";
 
 export class SqlGenError extends Error {
   constructor(message: string) {
@@ -182,11 +182,17 @@ function castType(type: string): string {
   return t.replace(/^(character|char)(?=$|\[)/i, "bpchar").replace(/^bit(?=$|\[)/i, "varbit");
 }
 
+/** Why a masked value (or a row whose primary key is masked) cannot be worked with here. */
+export const MASKED_REASON =
+  "This value is masked personal data: the real value never reached VibeLens, so it cannot be edited, filtered on or written into SQL. Turn masking off in the connection's settings to work with it, or use a SQL statement of your own.";
+
 /**
- * Why `cell` cannot be edited, filtered on or written into SQL: it is (or contains) a value that was
- * too large to load in full, so only its start is known here. `null` for every ordinary value.
+ * Why `cell` cannot be edited, filtered on or written into SQL: it is (or contains) masked personal
+ * data, whose real value is not here at all, or a value that was too large to load in full, so only
+ * its start is known here. `null` for every ordinary value.
  */
 export function uneditableReason(cell: Cell | undefined): string | null {
+  if (findMasked(cell)) return MASKED_REASON;
   const cut = findTruncated(cell);
   if (!cut) return null;
   return `This value was too large to load in full (${formatBytes(cut.$truncated.bytes)}): only its start is known here, so it cannot be edited, filtered on or written into SQL. Use a SQL statement of your own for it.`;
@@ -250,8 +256,9 @@ export function sqlLiteral(cell: Cell | undefined, dataType: string, opts: Liter
 /** The text shown in an editor / filter box for a cell value. */
 export function cellToEditText(cell: Cell | undefined): string {
   if (cell === null || cell === undefined) return "";
-  // Never the start of a cut value: text that can be edited and saved must be the whole value.
-  if (isTruncatedCell(cell)) return "";
+  // Never the start of a cut value, nor a masked marker: text that can be edited and saved must be
+  // the whole value.
+  if (isTruncatedCell(cell) || findMasked(cell)) return "";
   if (typeof cell === "string") return cell;
   if (typeof cell === "number" || typeof cell === "boolean") return String(cell);
   if (isBytesCell(cell)) return `\\x${bytesToHex(cell)}`;

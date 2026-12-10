@@ -13,6 +13,7 @@ pub mod mysql;
 pub mod pg;
 pub mod profiles;
 pub mod redshift;
+mod stream;
 pub mod valkey;
 pub mod workspace;
 

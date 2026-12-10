@@ -196,6 +196,30 @@ pub(crate) fn lex_unambiguous(sql: &str) -> Result<Vec<Tok>, String> {
     Ok(with)
 }
 
+/// Code tokens for `masking::catalog`, comments dropped. `None` when the text does not lex the
+/// same under every `sql_mode`, or holds an assignment, an executable comment or an optimizer
+/// hint: none of those belongs in a plain catalog read.
+pub(crate) fn name_tokens(sql: &str) -> Option<Vec<crate::masking::NameTok>> {
+    use crate::masking::NameTok;
+    let toks = lex_unambiguous(sql).ok()?;
+    let mut out = Vec::new();
+    for t in &toks {
+        out.push(match t.kind {
+            Kind::Word => NameTok::Word(text(sql, t).to_ascii_lowercase()),
+            Kind::Backtick => {
+                let s = text(sql, t);
+                NameTok::Word(s[1..s.len() - 1].replace("``", "`").to_ascii_lowercase())
+            }
+            Kind::Str => NameTok::Str,
+            Kind::Punct => NameTok::Punct(sql.as_bytes()[t.start]),
+            Kind::LineComment | Kind::BlockComment => continue,
+            Kind::Variable => NameTok::Variable,
+            Kind::Assign | Kind::ExecComment | Kind::Hint => return None,
+        });
+    }
+    Some(out)
+}
+
 /// `t`'s text.
 pub(crate) fn text<'a>(sql: &'a str, t: &Tok) -> &'a str {
     &sql[t.start..t.end]

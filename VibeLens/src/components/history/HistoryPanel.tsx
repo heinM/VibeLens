@@ -12,7 +12,7 @@ import { ConfirmDialog, EmptyState } from "../ui";
 import { copyToClipboard } from "../ui/clipboard";
 import { formatCount, formatElapsed } from "../grid/cellFormat";
 import { showToast } from "../grid/toast";
-import { clockTime, collapseSql, filterEntries, groupByDay, timeAgo, type HistoryRow } from "./historyModel";
+import { clockTime, collapseSql, filterEntries, groupByDay, isSummary, timeAgo, type HistoryRow } from "./historyModel";
 
 const DAY_H = 28;
 const ENTRY_H = 70;
@@ -151,6 +151,12 @@ export function HistoryPanel() {
       const t = target(e);
       if (!t.profileId) {
         showToast({ title: "Connection no longer exists", detail: "The statement was opened without a connection. Choose one, then run it.", tone: "info" });
+        newSqlTab({ ...t, contents: e.sql });
+        return;
+      }
+      // A summary only describes a change, and its names came from the server: never execute it.
+      if (isSummary(e.sql)) {
+        showToast({ title: "Nothing to run", detail: "This entry is a summary of a change, not the statements that ran. It was opened without running.", tone: "info" });
         newSqlTab({ ...t, contents: e.sql });
         return;
       }

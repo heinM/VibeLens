@@ -8,6 +8,7 @@
 // errs towards removing too much: predicates and expressions go, operator names and columns stay.
 import type { Cell, ColumnMeta } from "../../ipc/types";
 import { redactSqlLiterals } from "../../lib/sqlIntel/redact";
+import { isMaskedCell, maskedDisplay } from "../grid/cellFormat";
 import { stripExplainPrefix } from "./planPrompt";
 import { redactConditionText } from "./planRedact";
 
@@ -17,7 +18,9 @@ export interface TextPlanSection {
   text: string;
 }
 
-const cellText = (c: Cell): string => (c === null || c === undefined ? "" : typeof c === "string" ? c : typeof c === "object" ? JSON.stringify(c) : String(c));
+// A plan line holding a literal that looks like personal data arrives masked: shown as its chip text.
+const cellText = (c: Cell): string =>
+  c === null || c === undefined ? "" : typeof c === "string" ? c : isMaskedCell(c) ? maskedDisplay(c) : typeof c === "object" ? JSON.stringify(c) : String(c);
 
 /**
  * The plan sections of an Iceberg `EXPLAIN` result, or null when the result does not have the shape

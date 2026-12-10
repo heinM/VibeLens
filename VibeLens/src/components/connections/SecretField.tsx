@@ -62,7 +62,7 @@ export function SecretField({
     );
   }
   return (
-    <FormField label={label} htmlFor={id} optional={optional} hint={hint ?? "Saved to the OS keychain. It is never written to disk or shown again."}>
+    <FormField label={label} htmlFor={id} optional={optional} hint={hint ?? "Kept in the app's credential storage (the OS keychain, or an encrypted file behind Touch ID). Never shown again."}>
       <div className="flex items-center gap-2">
         <Input
           id={id}

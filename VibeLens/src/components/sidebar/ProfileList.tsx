@@ -1,13 +1,14 @@
+import { hasAccessTab, openAccessTab } from "../access/runAccess";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Ellipsis, FlaskConical, Import, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Ellipsis, FlaskConical, Import, Layers, Plus } from "lucide-react";
 import { useUIStore } from "../../store/useUIStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import { useConnect, useConnectionStatuses, useDisconnect } from "../../hooks/useConnectionStatus";
 import { PROFILES_KEY, useProfiles } from "../../hooks/useProfiles";
 import { useTabActions } from "../../hooks/useTabActions";
 import { api, asError } from "../../ipc/commands";
-import type { ConnectionProfile } from "../../ipc/types";
+import type { ConnectionProfile, Environment } from "../../ipc/types";
 import { cn } from "../../lib/cn";
 import { Button, EnvBadge, ErrorBox, IconButton } from "../ui";
 import { useMenu, type MenuEntry } from "../ui/Menu";
@@ -34,6 +35,35 @@ function profileTitle(p: ConnectionProfile): string {
   return `${p.name} (Apache Iceberg, ${where})`;
 }
 
+const ENV_ORDER: Environment[] = ["prod", "staging", "test", "dev"];
+const GROUP_KEY = "vibelens.connections.groupByEnv";
+const COLLAPSED_KEY = "vibelens.connections.collapsedEnvs";
+
+function loadGroup(): boolean {
+  try {
+    return localStorage.getItem(GROUP_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function loadCollapsed(): Environment[] {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is Environment => ENV_ORDER.includes(x as Environment)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function save(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    /* storage unavailable: the choice just won't persist */
+  }
+}
+
 export function ProfileList() {
   const { data: profiles, isLoading, error } = useProfiles();
   const { data: statuses } = useConnectionStatuses();
@@ -45,6 +75,8 @@ export function ProfileList() {
   const { newSqlTab, newValkeyConsole } = useTabActions();
   const { menuNode, openAt, openFrom } = useMenu();
   const qc = useQueryClient();
+  const [grouped, setGrouped] = useState(loadGroup);
+  const [collapsed, setCollapsed] = useState<Environment[]>(loadCollapsed);
   const [demoBusy, setDemoBusy] = useState(false);
   const [demoError, setDemoError] = useState<ReturnType<typeof asError> | null>(null);
 
@@ -60,6 +92,25 @@ export function ProfileList() {
       setDemoBusy(false);
       await qc.invalidateQueries({ queryKey: PROFILES_KEY });
     }
+  };
+
+  const toggleGrouped = () => {
+    setGrouped((g) => {
+      save(GROUP_KEY, g ? "0" : "1");
+      return !g;
+    });
+  };
+  const toggleEnv = (env: Environment) => {
+    setCollapsed((c) => {
+      const next = c.includes(env) ? c.filter((e) => e !== env) : [...c, env];
+      save(COLLAPSED_KEY, JSON.stringify(next));
+      return next;
+    });
+  };
+  const setAllCollapsed = (except: Environment | null) => {
+    const next = ENV_ORDER.filter((e) => e !== except);
+    save(COLLAPSED_KEY, JSON.stringify(next));
+    setCollapsed(next);
   };
 
   const stateOf = (id: string) => statuses?.find((s) => s.profileId === id)?.state ?? "disconnected";
@@ -78,9 +129,53 @@ export function ProfileList() {
           : p.engine === "redshift" || p.engine === "mysql"
             ? { label: "New SQL tab", onSelect: () => newSqlTab({ profileId: p.id, database: null }) }
             : { label: "New Valkey console", onSelect: () => newValkeyConsole({ profileId: p.id }) },
+      ...(hasAccessTab(p.engine) ? [{ label: "Roles & access", onSelect: () => openAccessTab(p.id, null) }] : []),
       "separator",
       { label: "Edit connection…", onSelect: () => openWizard(p.id) },
     ];
+  };
+
+  const renderRow = (p: ConnectionProfile) => {
+          const selected = p.id === activeProfileId;
+          const st = stateOf(p.id);
+          return (
+            <div
+              key={p.id}
+              role="option"
+              aria-selected={selected}
+              tabIndex={0}
+              title={profileTitle(p)}
+              onClick={() => setActiveTarget(p.id, null)}
+              onDoubleClick={() => st === "disconnected" || st === "error" ? connect.mutate(p.id) : undefined}
+              onContextMenu={(e) => openAt(e, menuFor(p))}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") setActiveTarget(p.id, null);
+                if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) openFrom(e.currentTarget, menuFor(p));
+              }}
+              className={cn(
+                "group relative flex h-8 cursor-default items-center gap-2 pl-3 pr-1 outline-none",
+                selected ? "bg-accent/15" : "hover:bg-panel-2",
+              )}
+            >
+              {selected && <span aria-hidden className="absolute inset-y-1 left-0 w-0.5 rounded-r bg-accent" />}
+              <EngineIcon engine={p.engine} />
+              <span className="min-w-0 flex-1 truncate text-[13px]">{p.name || "(unnamed)"}</span>
+              <EnvBadge env={p.environment} />
+              <StatusDot state={st} />
+              <button
+                type="button"
+                aria-label={`Actions for ${p.name}`}
+                aria-haspopup="menu"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openFrom(e.currentTarget, menuFor(p), "right");
+                }}
+                className="flex size-6 shrink-0 items-center justify-center rounded text-muted opacity-0 hover:bg-border hover:text-fg focus-visible:opacity-100 group-hover:opacity-100"
+              >
+                <Ellipsis className="size-4" />
+              </button>
+            </div>
+          );
   };
 
   return (
@@ -90,6 +185,9 @@ export function ProfileList() {
         count={profiles?.length}
         actions={
           <>
+            <IconButton label={grouped ? "Ungroup connections" : "Group connections by environment"} onClick={toggleGrouped}>
+              <Layers className={cn("size-4", grouped && "text-accent")} />
+            </IconButton>
             <IconButton label="Import connections" onClick={() => useUIStore.getState().setImportOpen(true)}>
               <Import className="size-4" />
             </IconButton>
@@ -129,45 +227,32 @@ export function ProfileList() {
             </div>
           </div>
         )}
-        {profiles?.map((p) => {
-          const selected = p.id === activeProfileId;
-          const st = stateOf(p.id);
+        {profiles && !grouped && profiles.map(renderRow)}
+        {profiles && grouped && ENV_ORDER.map((env) => {
+          const items = profiles.filter((p) => p.environment === env);
+          if (items.length === 0) return null;
+          const open = !collapsed.includes(env);
           return (
-            <div
-              key={p.id}
-              role="option"
-              aria-selected={selected}
-              tabIndex={0}
-              title={profileTitle(p)}
-              onClick={() => setActiveTarget(p.id, null)}
-              onDoubleClick={() => st === "disconnected" || st === "error" ? connect.mutate(p.id) : undefined}
-              onContextMenu={(e) => openAt(e, menuFor(p))}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") setActiveTarget(p.id, null);
-                if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) openFrom(e.currentTarget, menuFor(p));
-              }}
-              className={cn(
-                "group relative flex h-8 cursor-default items-center gap-2 pl-3 pr-1 outline-none",
-                selected ? "bg-accent/15" : "hover:bg-panel-2",
-              )}
-            >
-              {selected && <span aria-hidden className="absolute inset-y-1 left-0 w-0.5 rounded-r bg-accent" />}
-              <EngineIcon engine={p.engine} />
-              <span className="min-w-0 flex-1 truncate text-[13px]">{p.name || "(unnamed)"}</span>
-              <EnvBadge env={p.environment} />
-              <StatusDot state={st} />
-              <button
-                type="button"
-                aria-label={`Actions for ${p.name}`}
-                aria-haspopup="menu"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  openFrom(e.currentTarget, menuFor(p), "right");
+            <div key={env}>
+              <div
+                role="button"
+                tabIndex={0}
+                aria-expanded={open}
+                onClick={(e) => (e.altKey ? setAllCollapsed(env) : toggleEnv(env))}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    toggleEnv(env);
+                  }
                 }}
-                className="flex size-6 shrink-0 items-center justify-center rounded text-muted opacity-0 hover:bg-border hover:text-fg focus-visible:opacity-100 group-hover:opacity-100"
+                title="Click to expand or collapse. Alt-click shows only this group."
+                className="flex h-7 cursor-default items-center gap-1 pl-1.5 pr-2 text-[11px] uppercase tracking-wide text-muted outline-none hover:bg-panel-2"
               >
-                <Ellipsis className="size-4" />
-              </button>
+                {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                <EnvBadge env={env} />
+                <span className="ml-auto tabular-nums">{items.length}</span>
+              </div>
+              {open && items.map(renderRow)}
             </div>
           );
         })}

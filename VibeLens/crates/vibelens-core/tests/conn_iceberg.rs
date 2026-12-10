@@ -150,6 +150,7 @@ fn base(name: &str, options: Option<IcebergOptions>) -> ConnectionProfile {
         tunnel: None,
         environment: Environment::Dev,
         ai_data_access: AiDataAccess::Results,
+        pii_masking: Default::default(),
         color: None,
         pg: PgOptions::default(),
         valkey: ValkeyOptions::default(),

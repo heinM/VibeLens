@@ -37,7 +37,11 @@ aws-sdk-ssooidc = { version = "1.121.0", default-features = false, features = ["
 aws-sigv4 = "1.6.4"
 aws-smithy-async = "1.3.1"
 aws-smithy-runtime-api = "1.19.2"
+# AES-256-GCM for the Touch ID secrets file (vault::sealed). The same build rustls already uses.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.23.1"
+# A request body that is wiped when reqwest drops it (redshift::entra; already in the lockfile).
+bytes = "1.12.2"
 chrono = { version = "0.4.45", features = ["serde"] }
 datafusion = { version = "54", optional = true }
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
@@ -58,6 +62,8 @@ keyring-core = "1.0.1"
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
 # Reading DataGrip / IntelliJ dataSources.xml for the connection importer (already in the lockfile via Tauri).
 quick-xml = "0.42"
+# Personal-data detection (masking::detect). Already in the lockfile through other crates.
+regex = "1.13.2"
 redis = { version = "1.8.1", features = ["tokio-comp", "tokio-rustls-comp", "cluster-async", "connection-manager", "aio", "tls-rustls-insecure"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "charset"] }
 reqwest012 = { version = "0.12", package = "reqwest", default-features = false, features = ["json", "rustls-tls-native-roots"], optional = true }
@@ -88,6 +94,11 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+# Secure Enclave key and the Touch ID prompt (vault::enclave). All already in the lockfile.
+core-foundation = "0.10.1"
+objc2 = "0.6.5"
+security-framework = "3.7.0"
+security-framework-sys = "2.17.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1.1.0"

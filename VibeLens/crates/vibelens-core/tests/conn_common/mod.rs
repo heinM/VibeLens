@@ -24,6 +24,7 @@ pub fn pg_profile(name: &str) -> ConnectionProfile {
         tunnel: None,
         environment: Environment::Dev,
         ai_data_access: AiDataAccess::default(),
+        pii_masking: Default::default(),
         color: None,
         pg: PgOptions::default(),
         valkey: ValkeyOptions::default(),

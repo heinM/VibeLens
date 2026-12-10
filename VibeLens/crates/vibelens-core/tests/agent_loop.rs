@@ -367,6 +367,7 @@ fn profile(
         tunnel: None,
         environment: env,
         ai_data_access: access,
+        pii_masking: Default::default(),
         color: None,
         pg: Default::default(),
         valkey: Default::default(),

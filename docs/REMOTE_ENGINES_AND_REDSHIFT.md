@@ -211,7 +211,7 @@ A new `EngineKind::Redshift` with `ConnectionProfile.redshift: Option<RedshiftOp
 | `target` | `provisioned { clusterIdentifier }` or `serverless { workgroupName }`. |
 | `database` | Database to run in. Required. |
 | `aws` | `AwsTarget`: identity and region. |
-| `auth` | `iamIdentity` (default), `dbUser { dbUser }` (provisioned only) or `secret { secretArn }`. |
+| `auth` | `iamIdentity` (default), `dbUser { dbUser }` (provisioned only), `secret { secretArn }`, or `entraBrowser { … }` for a direct connection (3.5). |
 
 - `iamIdentity`: the caller's IAM identity is the database user (`IAM:user` or `IAMR:role`).
   Needs `redshift:GetClusterCredentialsWithIAM` or `redshift-serverless:GetCredentials`.
@@ -261,6 +261,68 @@ plus the statement's own duration and result size where the UI shows them.
   SageMaker UDF still invokes that function; no check of the statement's text can see it. The
   database role used with the agent should therefore not have `EXECUTE` on external functions.
 
+### 3.5 Direct connection with Microsoft Entra sign-in
+
+The Data API needs `redshift-data:*` on an AWS identity. Where a warehouse is instead reached
+the way the Redshift JDBC driver's `BrowserAzureOAuth2CredentialsProvider` reaches it (Redshift
+native identity provider federation with Microsoft Entra ID, no IAM permission at all), the
+profile's `auth` is `entraBrowser { host, port, tenantId, clientId, scope, listenPort }`. Those
+are the driver's `HOST`, port, `idp_tenant`, `client_id`, `scope` and `listen_port`, so an Entra
+application registered for the driver works unchanged. `target` and `aws` are ignored.
+
+- **Sign-in** (`redshift/entra.rs`). The browser is opened at
+  `https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize` (`response_mode=form_post`,
+  scope `openid {scope}`), Entra posts the code to `http://localhost:{listenPort}/redshift/`,
+  and the code is exchanged at the tenant's `token` endpoint. PKCE (S256) is added to what the
+  driver does. The redirect is accepted only with this sign-in's `state`; other requests are
+  answered and ignored. The user has 100 s to finish.
+- **Connection** (`redshift/wire.rs`, `redshift/direct.rs`). TCP to `host:port`, TLS always,
+  verified against `host` with the OS trust store. The startup message carries no `user`, and
+  `idp_type=AzureAD`; Redshift answers authentication request 14 and the token is sent in an
+  `i` message. Statements use the simple query protocol with text results, one statement per
+  message, so each commits on its own exactly as through the Data API.
+- **Why not `tokio-postgres`.** It cannot omit `user` or answer request 14, and its extended
+  protocol looks types up in catalogs Redshift does not have. The protocol subset needed is
+  small, so it is implemented directly rather than by patching the driver.
+- **The token (R1, R3).** Memory only, never the vault, a log or an error. It is sent only to
+  the profile's endpoint over verified TLS. It is shared by connections that use the same
+  Entra application, so a test and the connect after it open the browser once, and it is
+  dropped when Redshift refuses it or shortly before it expires. The authorization code goes
+  only to Microsoft's token endpoint, with no redirect followed. The shell opens only
+  `https://login.microsoftonline.com/` addresses.
+- **Same rules as 3.4.** Transaction control is refused in every mode, a read-only run is
+  checked before anything is sent, and the bounds, production guard and agent rules apply
+  unchanged. A provably read-only script may reuse an idle session; anything else gets a
+  session of its own that is closed afterwards, so a `SET` cannot leak into a later run.
+- **Timeout and cancel (R8).** A cancel request is sent and the session dropped on cancel, on
+  timeout, when the receiver goes away, and when `max_rows` is reached.
+- **Through PGProxy.** `entraBrowser.pgproxy { tokenLogin, healthUrl, caCertPath }` says the
+  endpoint is a [capitec/pg-proxy](https://github.com/capitec/pg-proxy) in front of Redshift.
+  The proxy has two ways to let a person in, and the profile says which:
+  - `tokenLogin: false`: the proxy passes Redshift's identity provider request (14) through
+    unchanged, so the session is the one described above and the person is themselves inside
+    Redshift. The startup message goes out in a single write, which Redshift needs when it
+    arrives through the proxy's TLS.
+  - `tokenLogin: true` (the proxy's `OIDC_AUTH`): the proxy asks for a cleartext password and
+    validates the Entra token itself, then connects to Redshift with its service account.
+    The token is sent in a password message, and `plugin_name` / `idp_type` are left out of
+    the startup message: the proxy forwards startup settings to Redshift, where they would
+    start a second sign-in. The scope must give the audience the proxy expects
+    (`OIDC_AUDIENCE`). A password request is answered with the token only in this mode; a
+    mismatch either way is an error that names the setting.
+  TLS is still required and verified (`caCertPath` adds an internal CA; a proxy without
+  `TLS_ENABLED` is refused). `healthUrl` makes Test connection check `GET /ready` first. The
+  proxy's shunt mode refuses transaction control, which this engine never sends. A cancel
+  request reaches Redshift only in pass-through mode; in token mode the dropped session ends
+  the statement.
+- **Catalog.** `SVV_REDSHIFT_DATABASES`, `SVV_ALL_SCHEMAS`, `SVV_ALL_TABLES` and
+  `SVV_ALL_COLUMNS`, each with an older view as the fallback. Names are sent as quoted
+  literals with `'` and `\` doubled.
+- **Costs of this mode.** The machine needs a network path to the endpoint (VPN or a publicly
+  accessible cluster), the token is a bearer credential held in memory while the app runs,
+  results carry no Redshift query id, and a new sign-in is needed after a restart or when the
+  token expires. Only Microsoft's public cloud is supported.
+
 ---
 
 ## 4. Contract (fixed names)
@@ -305,7 +367,12 @@ pub struct RedshiftOptions { target: RedshiftTarget, database: String, aws: AwsT
 /// tag = "kind": "provisioned" | "serverless"
 pub enum RedshiftTarget { Provisioned { cluster_identifier: String }, Serverless { workgroup_name: String } }
 /// tag = "kind": "iamIdentity" | "dbUser" | "secret"
-pub enum RedshiftAuth { IamIdentity, DbUser { db_user: String }, Secret { secret_arn: String } }
+pub enum RedshiftAuth {
+    IamIdentity, DbUser { db_user: String }, Secret { secret_arn: String },
+    EntraBrowser { host: String, port: u16, tenant_id: String, client_id: String, scope: String, listen_port: u16,
+                   pgproxy: Option<RedshiftProxyOptions> },
+}
+pub struct RedshiftProxyOptions { token_login: bool, health_url: Option<String>, ca_cert_path: Option<String> }
 
 pub struct RedshiftTableRef { schema: String, name: String, kind: String /* TABLE, VIEW, … as Redshift reports it */ }
 pub struct RedshiftColumn { name: String, type_name: String, nullable: bool, length: Option<i32>, precision: Option<i32>, scale: Option<i32>, default_value: Option<String> }
@@ -323,7 +390,9 @@ export type IcebergQueryEngine =
   | { kind: "spark"; url: string; catalog: string; auth: HttpEngineAuth; caCertPath: string | null; proxyUser: string | null; sessionConf: Record<string, string>; sessionStartTimeoutSecs: number | null };
 
 export type RedshiftTarget = { kind: "provisioned"; clusterIdentifier: string } | { kind: "serverless"; workgroupName: string };
-export type RedshiftAuth = { kind: "iamIdentity" } | { kind: "dbUser"; dbUser: string } | { kind: "secret"; secretArn: string };
+export type RedshiftAuth = { kind: "iamIdentity" } | { kind: "dbUser"; dbUser: string } | { kind: "secret"; secretArn: string }
+  | { kind: "entraBrowser"; host: string; port: number; tenantId: string; clientId: string; scope: string; listenPort: number; pgproxy?: RedshiftProxyOptions | null };
+export interface RedshiftProxyOptions { tokenLogin: boolean; healthUrl: string | null; caCertPath: string | null }
 export interface RedshiftOptions { target: RedshiftTarget; database: string; aws: AwsTarget; auth: RedshiftAuth }
 export interface RedshiftTableRef { schema: string; name: string; kind: string }
 export interface RedshiftColumn { name: string; typeName: string; nullable: boolean; length: number | null; precision: number | null; scale: number | null; defaultValue: string | null }

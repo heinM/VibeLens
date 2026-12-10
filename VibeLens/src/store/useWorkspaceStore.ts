@@ -22,7 +22,7 @@ import {
   type PersistedWorkspace,
 } from "./workspacePersist";
 
-export type TabKind = "sql" | "valkey" | "table" | "erd" | "icetable";
+export type TabKind = "sql" | "valkey" | "table" | "erd" | "icetable" | "access";
 
 export interface WorkspaceTab {
   id: string;
@@ -52,6 +52,8 @@ interface WorkspaceState {
   /** Reads the file and opens it (or refreshes the open tab if not dirty). */
   openWorkspaceFile: (path: string, profileId?: string | null) => Promise<string>;
   saveTab: (id: string, path?: string) => Promise<void>;
+  /** Re-reads the tab's file from disk and replaces the editor text, discarding unsaved edits. Resolves true when the text changed. */
+  syncTab: (id: string) => Promise<boolean>;
   /** Once per page load, after the profile list is known: tabs bound to a profile that no longer exists become unbound. */
   reconcileRestored: (profileIds: readonly string[]) => void;
   /** Once per page load: clean tabs backed by a workspace file are read from the file again (it is the truth, and a tab whose text was too big to keep has none). */
@@ -142,6 +144,16 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         if (!target) throw new Error("No path to save to");
         await api.wsWrite(target, tab.contents);
         get().updateTab(id, { path: target, title: basename(target), dirty: false });
+      },
+      syncTab: async (id) => {
+        const tab = get().tabs.find((t) => t.id === id);
+        if (!tab?.path) throw new Error("This worksheet is not backed by a file");
+        const contents = await api.wsRead(tab.path);
+        const now = get().tabs.find((t) => t.id === id);
+        if (!now || now.path !== tab.path) return false;
+        const changed = now.contents !== contents;
+        get().updateTab(id, { contents, dirty: false });
+        return changed;
       },
       reconcileRestored: (profileIds) => {
         if (reconciled) return;

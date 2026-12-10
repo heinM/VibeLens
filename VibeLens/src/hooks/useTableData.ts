@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, asError } from "../ipc/commands";
 import type { Cell, ColumnInfo, ErrorPayload, ObjectKind, QueryEvent } from "../ipc/types";
 import { buildCount, buildSelectPage, buildWhere, planTablePage, type FilterRow, type SortKey } from "../components/table/sqlGen";
+import { keyBlocked } from "../components/table/tableRows";
 
 export interface TableDataArgs {
   profileId: string | null;
@@ -121,7 +122,9 @@ export function useTableData(a: TableDataArgs): TableData {
         where: where.sql,
         orderBy: plan.orderBy,
         after: useKeyset ? { keys: plan.keys, values: cursorForPage } : null,
-        offset: plan.keyset ? 0 : pageIndex * pageSize,
+        // Without a cursor (the last row's key was masked, so it cannot go into SQL) the same
+        // ordering is paged by OFFSET instead.
+        offset: useKeyset ? 0 : pageIndex * pageSize,
       };
       sqlText = buildSelectPage({ ...base, limit: pageSize });
       probeSql = buildSelectPage({ ...base, limit: pageSize + 1 });
@@ -145,7 +148,9 @@ export function useTableData(a: TableDataArgs): TableData {
       const hasNext = buffer.length > pageSize;
       const rows = hasNext ? buffer.slice(0, pageSize) : buffer;
       const last = rows[rows.length - 1];
-      const nextCursor = hasNext && last && plan.keyset ? plan.keyIdx.map((i) => last[i] ?? null) : null;
+      const keys = hasNext && last && plan.keyset ? plan.keyIdx.map((i) => last[i] ?? null) : null;
+      // A masked (or cut) key is not a position: it is never written into the next page's SQL.
+      const nextCursor = keys && !keys.some(keyBlocked) ? keys : null;
       setState({ status: "ready", rows, error: null, elapsedMs: elapsed, hasNext, sql: sqlText, page: pageIndex });
       // Remember where the next page starts (keyset); pages after this one are no longer valid.
       setPaging((p) => {

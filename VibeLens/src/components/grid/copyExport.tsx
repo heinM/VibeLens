@@ -5,7 +5,7 @@ import type { MenuEntry } from "../ui/Menu";
 import { copyToClipboard } from "../ui/clipboard";
 import type { InsertTarget } from "./exportFormats";
 import { defuseFormula, toJson, toMarkdownTable, toSqlInserts } from "./exportFormats";
-import { copyText, countTruncated, formatCount, formatDelimited, withTruncatedNote, type CellRange } from "./cellFormat";
+import { copyText, countMasked, countTruncated, formatCount, formatDelimited, withMaskedNote, withTruncatedNote, type CellRange } from "./cellFormat";
 import { ExportDialog, type ExportFormat } from "./ExportDialog";
 
 export interface CopyExportArgs {
@@ -44,8 +44,9 @@ export function useCopyExport(args: CopyExportArgs): { buildEntries: () => MenuE
     const selCells = sel ? (sel.r1 - sel.r0 + 1) * (sel.c1 - sel.c0 + 1) : 0;
     const none = rows.length === 0 || columns.length === 0;
     const all = (): CellRange => ({ r0: 0, r1: rows.length - 1, c0: 0, c1: columns.length - 1 });
-    // A value that was too large to load is copied as a note, not as data: the confirmation says so.
-    const cut = (label: string, from: Cell[][], range?: CellRange) => withTruncatedNote(label, countTruncated(from, range));
+    // A value that was too large to load is copied as a note, and a masked one as a placeholder, not
+    // as data: the confirmation says so.
+    const cut = (label: string, from: Cell[][], range?: CellRange) => withMaskedNote(withTruncatedNote(label, countTruncated(from, range)), countMasked(from, range));
     // INSERT statements cannot hold such a note: generating them fails, and the reason is shown instead.
     const copyInserts = (cols: ColumnMeta[], from: Cell[][]) => {
       try {

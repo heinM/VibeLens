@@ -6,7 +6,7 @@ import type { Cell, ColumnMeta } from "../../ipc/types";
 import { readStorage, writeStorage } from "../layout/storage";
 import { Button, Dialog, Field, Input } from "../ui";
 import { suggestFileName, toCsv, toJson, toSqlInserts, type InsertTarget } from "./exportFormats";
-import { formatCount, countTruncated, withTruncatedNote } from "./cellFormat";
+import { formatCount, countMasked, countTruncated, MASKED_PLACEHOLDER, withMaskedNote, withTruncatedNote } from "./cellFormat";
 import { showToast } from "./toast";
 
 export type ExportFormat = "csv" | "json" | "sql";
@@ -66,6 +66,9 @@ export function ExportDialog({
   // Values that were too large to load in full: a file would hold a note in their place.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const cutCount = useMemo(() => (format ? countTruncated(getRows()) : 0), [format]);
+  // Masked personal data: a file holds the placeholder in its place.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const maskedCount = useMemo(() => (format ? countMasked(getRows()) : 0), [format]);
   const fileName = useMemo(() => (format ? suggestFileName(baseName, EXT[format]) : ""), [format, baseName]);
 
   if (!format) return null;
@@ -92,7 +95,8 @@ export function ExportDialog({
       }
       const path = await api.exportFile(fileName, contents);
       if (path) {
-        showToast({ title: withTruncatedNote(`Exported ${formatCount(rows.length)} ${rows.length === 1 ? "row" : "rows"}`, countTruncated(rows)), detail: path, copyDetail: true });
+        const title = withTruncatedNote(`Exported ${formatCount(rows.length)} ${rows.length === 1 ? "row" : "rows"}`, countTruncated(rows));
+        showToast({ title: withMaskedNote(title, countMasked(rows)), detail: path, copyDetail: true });
         onClose();
       }
     } catch (e) {
@@ -129,6 +133,14 @@ export function ExportDialog({
             {format === "sql"
               ? "INSERT statements cannot be written for such a value, so this export will stop with an error. Export CSV or JSON, or query a shorter form of the column."
               : "The file will hold a note (‹value not loaded in full: …›) in place of each, not the data."}
+          </p>
+        )}
+        {maskedCount > 0 && (
+          <p role="note" className="rounded-md border border-border bg-panel-2/60 px-3 py-2 text-[12px] leading-5 text-fg">
+            {maskedCount === 1 ? "1 value is" : `${formatCount(maskedCount)} values are`} masked personal data.{" "}
+            {format === "sql"
+              ? "INSERT statements cannot be written for a masked value, so this export will stop with an error. Export CSV or JSON instead."
+              : `The file will hold ${MASKED_PLACEHOLDER} in place of each, not the data.`}
           </p>
         )}
         {format === "csv" && (

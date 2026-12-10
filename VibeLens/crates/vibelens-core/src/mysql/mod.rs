@@ -27,7 +27,7 @@ pub mod check;
 mod connect;
 mod error;
 mod exec;
-mod lex;
+pub(crate) mod lex;
 pub mod secret;
 mod validate;
 

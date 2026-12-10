@@ -347,6 +347,37 @@ fn word_lower(sql: &str, t: &Tok) -> String {
     sql[t.start..t.end].to_ascii_lowercase()
 }
 
+/// Code tokens of PostgreSQL text for `masking::catalog`, comments dropped. `None` when a
+/// `U&"…"` identifier with escapes could spell any name.
+pub(crate) fn name_tokens(sql: &str) -> Option<Vec<crate::masking::NameTok>> {
+    use crate::masking::NameTok;
+    let mut out = Vec::new();
+    for t in lex(sql).iter().filter(|t| !t.is_comment()) {
+        out.push(match t.kind {
+            TokKind::Word => NameTok::Word(word_lower(sql, t)),
+            TokKind::QuotedIdent => NameTok::Word(ident_text_exact(sql, t)?),
+            TokKind::Str => NameTok::Str,
+            TokKind::Number => NameTok::Other,
+            TokKind::Punct => NameTok::Punct(sql.as_bytes()[t.start]),
+            TokKind::LineComment | TokKind::BlockComment => continue,
+        });
+    }
+    Some(out)
+}
+
+/// A quoted identifier's name with its case kept (quoted names are case-sensitive), or `None`
+/// for a `U&"…"` form that uses escapes.
+fn ident_text_exact(sql: &str, t: &Tok) -> Option<String> {
+    let raw = &sql[t.start..t.end];
+    let (body, unicode) = match raw.strip_prefix("U&").or_else(|| raw.strip_prefix("u&")) {
+        Some(rest) => (rest, true),
+        None => (raw, false),
+    };
+    let inner = body.strip_prefix('"').unwrap_or(body);
+    let inner = inner.strip_suffix('"').unwrap_or(inner);
+    (!(unicode && inner.contains('\\'))).then(|| inner.replace("\"\"", "\""))
+}
+
 /// Splits a script into statements for sequential execution, respecting quotes, dollar-quoting
 /// and comments. Hand-written lexer (no `sqlparser`), so it never fails: unterminated quotes
 /// or comments simply run to the end of the input.

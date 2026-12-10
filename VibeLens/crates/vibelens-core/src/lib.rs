@@ -10,6 +10,7 @@
 //! - adapters   — [`pg`], [`mysql`], [`valkey`], [`aws`], [`vault`], [`profiles`], [`tunnel`], [`workspace`]
 //! - services   — [`connections::ConnectionManager`], [`agent::AgentService`]
 //! - [`sql`]    — statement classification used by the agent policy and the prod write-guard
+//! - [`masking`] — personal-data masking of results, applied before IPC and before the agent
 
 pub mod agent;
 #[cfg(feature = "iceberg")]
@@ -20,6 +21,7 @@ pub mod connections;
 pub mod error;
 pub mod iceberg;
 pub mod import;
+pub mod masking;
 pub mod model;
 pub mod mysql;
 pub mod pg;
@@ -42,3 +44,6 @@ pub use error::{CoreError, ErrorPayload, Result};
 #[cfg(test)]
 #[path = "../tests/services/mod.rs"]
 mod test_services;
+
+#[cfg(test)]
+mod access_statements_test;

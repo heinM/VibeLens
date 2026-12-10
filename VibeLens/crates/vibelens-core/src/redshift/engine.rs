@@ -488,21 +488,21 @@ impl Session<'_> {
 }
 
 #[derive(Default)]
-struct ResultSummary {
-    row_count: usize,
-    truncated: bool,
-    rows_affected: Option<u64>,
+pub(super) struct ResultSummary {
+    pub row_count: usize,
+    pub truncated: bool,
+    pub rows_affected: Option<u64>,
 }
 
 /// Statements whose affected-row count is worth reporting even when it is 0.
-fn is_row_write(stmt: &str) -> bool {
+pub(super) fn is_row_write(stmt: &str) -> bool {
     matches!(
         check::command_tag(stmt).as_deref(),
         Some("INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY")
     )
 }
 
-async fn emit(tx: &mpsc::Sender<QueryEvent>, ev: QueryEvent) -> Run<()> {
+pub(super) async fn emit(tx: &mpsc::Sender<QueryEvent>, ev: QueryEvent) -> Run<()> {
     tx.send(ev).await.map_err(|_| Stop::Gone)
 }
 
