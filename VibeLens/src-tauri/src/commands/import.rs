@@ -127,6 +127,8 @@ pub async fn import_save(
         profile.id = String::new();
         profile.created_at = None;
         profile.updated_at = None;
+        // An import never turns masking off: that takes a confirmed `save_profile`.
+        profile.pii_masking = vibelens_core::model::PiiMasking::Mask;
         if let Some(vibelens_core::model::TunnelConfig::Ssh {
             known_host_fingerprint,
             ..

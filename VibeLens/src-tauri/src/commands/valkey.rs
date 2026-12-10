@@ -2,6 +2,7 @@ use tauri::State;
 use vibelens_core::model::*;
 
 use vibelens_core::ErrorPayload;
+use vibelens_core::masking;
 
 use super::{CmdResult, err};
 use crate::state::AppState;
@@ -53,10 +54,17 @@ pub async fn vk_get_value(
     key: String,
     max_items: Option<usize>,
 ) -> CmdResult<ValkeyValue> {
+    let profile = state.profiles.get(&profile_id).map_err(err)?;
     let h = state.connections.valkey(&profile_id).await.map_err(err)?;
-    h.get_value(db, &key, max_items.unwrap_or(1000))
-        .await
-        .map_err(err)
+    let res = h.get_value(db, &key, max_items.unwrap_or(1000)).await;
+    if !profile.pii_masking.is_masked() {
+        return res.map_err(err);
+    }
+    // Values have no columns: the key name and hash field names give context, the rest is
+    // value evidence (`masking::mask_valkey_value`).
+    let mut v = res.map_err(|e| err(masking::scrub_error(e)))?;
+    masking::mask_valkey_value(&mut v, &profile.valkey.key_delimiter);
+    Ok(v)
 }
 
 #[tauri::command]
@@ -79,7 +87,16 @@ pub async fn vk_command(
         ));
     }
     let h = state.connections.valkey(&profile_id).await.map_err(err)?;
-    h.command(db, argv, allow_write.unwrap_or(false))
-        .await
-        .map_err(err)
+    let res = h
+        .command(db, argv.clone(), allow_write.unwrap_or(false))
+        .await;
+    if !profile.pii_masking.is_masked() {
+        return res.map_err(err);
+    }
+    let outcome = res.map_err(|e| err(masking::scrub_error(e)))?;
+    Ok(masking::mask_valkey_outcome(
+        &argv,
+        outcome,
+        &profile.valkey.key_delimiter,
+    ))
 }
