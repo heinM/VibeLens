@@ -3,11 +3,12 @@
 // read their rows into this model, and which statements make a change. Everything here is pure:
 // the tab runs the reads, shows the statements for review and runs them only on Apply.
 import type { Cell } from "../../ipc/types";
+import { ACCESS_SUMMARY, summaryLine } from "../history/historyModel";
 
 export type PrincipalKind = "user" | "role" | "group";
 
 export interface Principal {
-  /** Unique within a connection (`name`, `user@host`, or `kind:name`). */
+  /** Unique within a connection (`name`, user and host joined by NUL, or `kind:name`); not for display. */
   id: string;
   name: string;
   /** MySQL account host. */
@@ -246,3 +247,19 @@ export function matchesFilter(p: Principal, q: string): boolean {
 }
 
 export const principalLabel = (p: Principal): string => (p.host !== null ? `${p.name}@${p.host}` : p.name);
+
+// ---- history and display ----------------------------------------------------------------------
+
+/** What history keeps of a change: a one-line summary, never the statements (they can hold a password). */
+export const accessHistorySql = (title: string): string => summaryLine(ACCESS_SUMMARY, title);
+
+/** The error history keeps for a failed change. A server error can echo the statement, so none is kept when it held a password. */
+export const accessHistoryError = (stmts: Stmt[], message: string): string => (stmts.some((s) => s.sql !== s.display) ? "The change failed. The server's message is not kept because the change included a password." : message);
+
+// Control characters, Unicode line breaks and the bidirectional marks, embeddings, overrides and
+// isolates that can make a name read differently from what is sent.
+// eslint-disable-next-line no-control-regex
+const INVISIBLE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+
+/** For display only: shows each such character as `\u{…}`, so the reviewer sees exactly what is there. */
+export const visibleText = (s: string): string => s.replace(INVISIBLE, (c) => `\\u{${c.charCodeAt(0).toString(16).toUpperCase()}}`);

@@ -24,8 +24,14 @@ import {
   type TargetDef,
 } from "./accessModel";
 
-/** `'text'` for PostgreSQL with standard_conforming_strings on (the default since 9.1). */
-export const pgLiteral = (s: string): string => `'${s.replace(/'/g, "''")}'`;
+/**
+ * `'text'` for PostgreSQL. A backslash is refused rather than escaped: it is an escape character
+ * when the server runs with standard_conforming_strings off, so no spelling is right on every server.
+ */
+export function pgLiteral(s: string, what = "The value"): string {
+  if (s.includes("\\")) throw new AccessSqlError(`${what} contains a backslash, which PostgreSQL reads differently depending on standard_conforming_strings. Use a SQL tab for this one.`);
+  return `'${s.replace(/'/g, "''")}'`;
+}
 
 const ATTRS: { id: string; on: string; off: string; column: string; label: string; hint: string }[] = [
   { id: "login", on: "LOGIN", off: "NOLOGIN", column: "rolcanlogin", label: "Can sign in", hint: "LOGIN: a user. Without it the role is a group of privileges." },
@@ -56,7 +62,7 @@ function oid(p: Principal): string {
 
 function validUntilClause(v: string): string {
   const t = v.trim();
-  return `VALID UNTIL ${pgLiteral(t === "" ? "infinity" : checkName(t, "Valid until", 64))}`;
+  return `VALID UNTIL ${pgLiteral(t === "" ? "infinity" : checkName(t, "Valid until", 64), "Valid until")}`;
 }
 
 function connLimitClause(n: number | null): string {
@@ -201,7 +207,7 @@ export const pgAccess: AccessDialect = {
     let sql = words.join(" ");
     let display = sql;
     if (spec.password) {
-      sql += ` PASSWORD ${pgLiteral(checkSecret(spec.password, "Password"))}`;
+      sql += ` PASSWORD ${pgLiteral(checkSecret(spec.password, "Password"), "The password")}`;
       display += ` PASSWORD ${MASK}`;
     }
     const out: Stmt[] = [{ sql, display }];
@@ -223,7 +229,7 @@ export const pgAccess: AccessDialect = {
     return words.length ? [stmt(`ALTER ROLE ${ref(p)} WITH ${words.join(" ")}`)] : [];
   },
 
-  setPassword: (p, password) => [{ sql: `ALTER ROLE ${ref(p)} WITH PASSWORD ${pgLiteral(checkSecret(password, "Password"))}`, display: `ALTER ROLE ${ref(p)} WITH PASSWORD ${MASK}` }],
+  setPassword: (p, password) => [{ sql: `ALTER ROLE ${ref(p)} WITH PASSWORD ${pgLiteral(checkSecret(password, "Password"), "The password")}`, display: `ALTER ROLE ${ref(p)} WITH PASSWORD ${MASK}` }],
   rename: (p, newName) => [stmt(`ALTER ROLE ${ref(p)} RENAME TO ${quoteIdent(checkName(newName, "New name", 63))}`)],
   drop: (p) => [stmt(`DROP ROLE ${ref(p)}`)],
   grantMembership: (role, member, admin) => [stmt(`GRANT ${ref(role)} TO ${ref(member)}${admin ? " WITH ADMIN OPTION" : ""}`)],

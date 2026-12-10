@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { GrantDialog, MembershipDialog, PasswordDialog, PrincipalDialog, RenameDialog, ReviewSqlDialog } from "../AccessDialogs";
-import type { Principal } from "../accessModel";
+import { stmt, type Principal } from "../accessModel";
 import { mysqlAccess } from "../mysqlAccess";
 import { pgAccess } from "../pgAccess";
 import { redshiftAccess } from "../redshiftAccess";
@@ -64,5 +64,13 @@ describe("Roles & access dialogs", () => {
     const failed = renderToStaticMarkup(<ReviewSqlDialog {...props} transactional={false} error={{ code: "database", message: "role does not exist" }} failedIndex={1} />);
     expect(failed).toContain("Statements before the marked one were applied");
     expect(failed).not.toContain("hunter2");
+  });
+
+  it("shows hidden characters in names spelled out", () => {
+    const stmts = [stmt('DROP ROLE "ana\u202Egpj.exe"')];
+    const html = renderToStaticMarkup(<ReviewSqlDialog title={"Drop role ana\u202Egpj.exe"} stmts={stmts} danger note={null} transactional applying={false} error={null} failedIndex={null} environment={null} onApply={noop} onClose={noop} onOpenInSql={noop} />);
+    expect(html).not.toContain("\u202E");
+    expect(html).toContain("ana\\u{202E}gpj.exe");
+    expect(stmts[0].sql).toContain("\u202E");
   });
 });

@@ -16,7 +16,7 @@ import { Button, ConfirmDialog, EmptyState, EnvBadge, ErrorBox, IconButton, Inpu
 import { Notice } from "../ui/formKit";
 import { Chip, Segmented } from "../ui/wsKit";
 import { GrantDialog, MembershipDialog, PasswordDialog, PrincipalDialog, RenameDialog, ReviewSqlDialog } from "./AccessDialogs";
-import { AccessSqlError, matchesFilter, principalLabel, scriptOf, type GrantRow, type Principal, type PrincipalKind, type Stmt } from "./accessModel";
+import { AccessSqlError, accessHistoryError, accessHistorySql, matchesFilter, principalLabel, scriptOf, visibleText, type GrantRow, type Principal, type PrincipalKind, type Stmt } from "./accessModel";
 import { applyScript, dialectFor, runReads, type Target } from "./runAccess";
 
 type KindFilter = "all" | PrincipalKind;
@@ -121,8 +121,9 @@ export function AccessTab({ tab, active }: { tab: WorkspaceTab; active: boolean 
 
   const record = (title: string, ok: boolean, elapsedMs: number | null, error: string | null) => {
     try {
-      // The summary, never the statements: they can hold a password.
-      useHistoryStore.getState().record({ sql: `-- Roles & access: ${title}`, profileId, profileName: profile?.name ?? null, database, environment: profile?.environment ?? null, ok, elapsedMs, rowCount: null, error });
+      // The summary, never the statements: they can hold a password. Its names come from the
+      // server, so it is kept on one line and history never runs it.
+      useHistoryStore.getState().record({ sql: accessHistorySql(title), profileId, profileName: profile?.name ?? null, database, environment: profile?.environment ?? null, ok, elapsedMs, rowCount: null, error });
     } catch {
       /* history must never get in the way */
     }
@@ -140,7 +141,7 @@ export function AccessTab({ tab, active }: { tab: WorkspaceTab; active: boolean 
     if (!outcome.ok) {
       if (outcome.error.code === "confirm_required") return setConfirm(outcome.error.message);
       setConfirm(null);
-      record(proposal.title, false, null, outcome.error.message);
+      record(proposal.title, false, null, accessHistoryError(proposal.stmts, outcome.error.message));
       const wrapped = transactional && proposal.stmts.length > 1;
       setApplyError({ error: outcome.error, index: outcome.statementIndex === null ? null : outcome.statementIndex - (wrapped ? 1 : 0) });
       // Statements before a failure may have been applied: show the real state behind the dialog.
@@ -164,7 +165,8 @@ export function AccessTab({ tab, active }: { tab: WorkspaceTab; active: boolean 
   const all = overview?.principals ?? [];
   const canHaveMembers = !!selected && all.some((x) => dialect.canJoin(selected, x));
   const canBeMember = !!selected && all.some((x) => dialect.canJoin(x, selected));
-  const isMe = (p: Principal) => !!overview?.me && (p.id === overview.me || (p.kind === "user" && p.host === null && p.name === overview.me));
+  // `me` is the name the server reports (`user@host` on MySQL, whose ids are not labels).
+  const isMe = (p: Principal) => !!overview?.me && (p.id === overview.me || (p.kind === "user" && p.host === null && p.name === overview.me) || (p.host !== null && principalLabel(p) === overview.me));
   const filterOptions: { value: KindFilter; label: string }[] = [{ value: "all", label: "All" }, ...dialect.kinds.filter((k) => kindsPresent.has(k.kind)).map((k) => ({ value: k.kind as KindFilter, label: KIND_PLURAL[k.kind] }))];
 
   return (
@@ -442,7 +444,7 @@ export function AccessTab({ tab, active }: { tab: WorkspaceTab; active: boolean 
           <>
             <p>{confirm}</p>
             <p className="text-muted">
-              {proposal?.title} on {profile.name}.
+              {proposal ? visibleText(proposal.title) : null} on {profile.name}.
             </p>
           </>
         }
@@ -481,7 +483,7 @@ function MembershipList({
           {rows.map(({ other, id, admin }) => (
             <li key={id} className="inline-flex items-center gap-1 rounded-md border border-border bg-panel-2 py-0.5 pl-2 pr-0.5">
               <button type="button" className="font-mono text-[12px] hover:text-accent disabled:pointer-events-none" disabled={!other} onClick={() => other && onSelect(other.id)}>
-                {other ? principalLabel(other) : id}
+                {other ? principalLabel(other) : visibleText(id)}
               </button>
               {admin && <span className="text-[11px] text-warn">admin</span>}
               {other && (

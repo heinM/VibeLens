@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { Cell } from "../../../ipc/types";
-import { AccessSqlError, displayOf, scriptOf, type CreateSpec, type Principal, type ReadResults } from "../accessModel";
-import { mysqlAccess, myAccount, parseShowGrant, splitPrivileges } from "../mysqlAccess";
-import { pgAccess } from "../pgAccess";
+import { AccessSqlError, accessHistoryError, accessHistorySql, displayOf, scriptOf, visibleText, type CreateSpec, type Principal, type ReadResults } from "../accessModel";
+import { isSummary } from "../../history/historyModel";
+import { mysqlAccess, myAccount, myExistingAccount, myId, parseShowGrant } from "../mysqlAccess";
+import { pgAccess, pgLiteral } from "../pgAccess";
 import { redshiftAccess } from "../redshiftAccess";
 import { dialectFor, hasAccessTab } from "../runAccess";
 
@@ -136,18 +137,18 @@ describe("MySQL accounts and roles", () => {
 
   it("tells roles from users and reads lock state, limits and default roles", () => {
     expect(o.principals.map((p) => [p.id, p.kind, p.canLogin, p.system])).toEqual([
-      ["root@%", "user", true, false],
-      ["app@10.%", "user", true, false],
-      ["readers@%", "role", false, false],
-      ["mysql.sys@localhost", "user", false, true],
+      [myId("root", "%"), "user", true, false],
+      [myId("app", "10.%"), "user", true, false],
+      [myId("readers", "%"), "role", false, false],
+      [myId("mysql.sys", "localhost"), "user", false, true],
     ]);
     expect([app.connLimit, app.attrs]).toEqual([20, { locked: false, defaultRoles: true }]);
-    expect(o.memberships).toEqual([{ role: "readers@%", member: "app@10.%", admin: false }]);
+    expect(o.memberships).toEqual([{ role: myId("readers", "%"), member: myId("app", "10.%"), admin: false }]);
     expect([o.me, o.canManage]).toEqual(["root@%", true]);
   });
   it("falls back to names alone on a server without the MySQL 8 columns", () => {
     const old = mysqlAccess.parseOverview({ users: fail("Unknown column 'account_locked'"), usersBasic: ok(["User", "Host"], [["app", "%"]]), edges: fail("Table 'mysql.role_edges' doesn't exist"), me: ok(["me"], [["app@%"]]) });
-    expect(old.principals.map((p) => p.id)).toEqual(["app@%"]);
+    expect(old.principals.map((p) => p.id)).toEqual([myId("app", "%")]);
     expect(old.warnings).toHaveLength(2);
     expect(old.canManage).toBeNull();
   });
@@ -160,8 +161,29 @@ describe("MySQL accounts and roles", () => {
     expect(() => myAccount("x".repeat(33), "%")).toThrow(/32/);
     expect(() => mysqlAccess.setPassword(app, "p\\w")).toThrow(/backslash/);
   });
+  it("keeps accounts whose user or host contains @ apart", () => {
+    const o2 = mysqlAccess.parseOverview({ ...res, users: ok(res.users!.ok ? res.users!.columns : [], [["a@b", "c", "N", "N", "", 0, 0, "N", "N"], ["a", "b@c", "N", "N", "", 0, 0, "N", "N"]]), edges: ok(["FROM_USER", "FROM_HOST", "TO_USER", "TO_HOST", "WITH_ADMIN_OPTION"], []), me: ok(["me"], [["a@b@c"]]) });
+    expect(new Set(o2.principals.map((p) => p.id)).size).toBe(2);
+  });
+  it("addresses an existing account exactly as the server spells it", () => {
+    const acct = (name: string, host: string | null) => principal({ id: myId(name, host ?? ""), name, host });
+    // An empty host is its own account, not '%'.
+    expect(sqls(mysqlAccess.drop(acct("app", "")))).toEqual(["DROP USER 'app'@''"]);
+    expect(sqls(mysqlAccess.rename(acct("app", ""), " app2 "))).toEqual(["RENAME USER 'app'@'' TO 'app2'@''"]);
+    expect(sqls(mysqlAccess.rename(acct("app", "10.%"), "app2"))).toEqual(["RENAME USER 'app'@'10.%' TO 'app2'@'10.%'"]);
+    expect(myExistingAccount("o'brien", "%")).toBe("'o''brien'@'%'");
+    // A look-alike with spaces around its name or host would be trimmed into another account: refused.
+    for (const [n, h] of [[" app", "%"], ["app ", "%"], ["app", " %"], ["", "%"], ["a\nb", "%"]] as const) {
+      expect(() => mysqlAccess.drop(acct(n, h))).toThrow(AccessSqlError);
+      expect(() => mysqlAccess.setPassword(acct(n, h), "pw")).toThrow(AccessSqlError);
+      expect(() => mysqlAccess.grantQueries(acct(n, h))).toThrow(AccessSqlError);
+    }
+    expect(() => mysqlAccess.drop(acct("app", null))).toThrow(/no host/);
+    expect(() => mysqlAccess.drop(acct("app ", "%"))).toThrow(/cannot address it safely/);
+    // Typed input for a new account is still trimmed, with an empty host meaning any host.
+    expect(sqls(mysqlAccess.create(spec({ kind: "role", name: " writers ", host: "" }), []))).toEqual(["CREATE ROLE 'writers'@'%'"]);
+  });
   it("reads SHOW GRANTS into rows with the statement that revokes each", () => {
-    expect(splitPrivileges("SELECT, INSERT (a, b), UPDATE")).toEqual(["SELECT", "INSERT (a, b)", "UPDATE"]);
     const acct = "'app'@'10.%'";
     expect(parseShowGrant("GRANT USAGE ON *.* TO `app`@`10.%`", acct)).toMatchObject({ scope: "global", object: "*.*", revoke: null });
     const db = parseShowGrant("GRANT SELECT, INSERT ON `shop`.* TO `app`@`10.%` WITH GRANT OPTION", acct)!;
@@ -169,14 +191,45 @@ describe("MySQL accounts and roles", () => {
     expect(sqls(db.revoke!)).toEqual(["REVOKE SELECT, INSERT, GRANT OPTION ON `shop`.* FROM 'app'@'10.%'"]);
     const tbl = parseShowGrant("GRANT SELECT (`id`, `name`), UPDATE ON `shop`.`odd``t` TO `app`@`10.%`", acct)!;
     expect([tbl.scope, tbl.object, tbl.privileges]).toEqual(["table", "shop.odd`t", ["SELECT (`id`, `name`)", "UPDATE"]]);
-    expect(parseShowGrant("GRANT EXECUTE ON PROCEDURE `shop`.`p` TO `app`@`10.%`", acct)?.scope).toBe("other");
+    expect(sqls(tbl.revoke!)).toEqual(["REVOKE SELECT (`id`, `name`), UPDATE ON `shop`.`odd``t` FROM 'app'@'10.%'"]);
+    const proc = parseShowGrant("GRANT EXECUTE ON PROCEDURE `shop`.`p` TO `app`@`10.%`", acct)!;
+    expect(proc.scope).toBe("other");
+    expect(sqls(proc.revoke!)).toEqual(["REVOKE EXECUTE ON PROCEDURE `shop`.`p` FROM 'app'@'10.%'"]);
+    const dyn = parseShowGrant("GRANT BACKUP_ADMIN,SYSTEM_VARIABLES_ADMIN ON *.* TO `app`@`10.%`", acct)!;
+    expect(sqls(dyn.revoke!)).toEqual(["REVOKE BACKUP_ADMIN, SYSTEM_VARIABLES_ADMIN ON *.* FROM 'app'@'10.%'"]);
+    expect(parseShowGrant("GRANT CREATE TEMPORARY TABLES ON `shop`.* TO 'app'@'10.%'", acct)?.privileges).toEqual(["CREATE TEMPORARY TABLES"]);
     // A role grant is a membership, not a privilege.
     expect(parseShowGrant("GRANT `readers`@`%` TO `app`@`10.%`", acct)).toBeNull();
+    expect(parseShowGrant("GRANT `readers`@`%` TO `app`@`10.%` WITH ADMIN OPTION", acct)).toBeNull();
+  });
+  it("rebuilds REVOKE from parsed parts and drops lines that do not parse completely", () => {
+    const acct = "'app'@'10.%'";
+    // A table name that carries text which the old lazy match would have spliced into REVOKE.
+    const odd = parseShowGrant("GRANT SELECT ON `shop`.`x`` TO y; DROP TABLE z; --` TO `app`@`10.%`", acct)!;
+    expect(odd.object).toBe("shop.x` TO y; DROP TABLE z; --");
+    expect(sqls(odd.revoke!)).toEqual(["REVOKE SELECT ON `shop`.`x`` TO y; DROP TABLE z; --` FROM 'app'@'10.%'"]);
+    // A quoted account name that looks like the end of the line does not end it.
+    const tricky = parseShowGrant("GRANT SELECT ON `shop`.* TO `x WITH GRANT OPTION`@`%`", acct)!;
+    expect(tricky.grantable).toBe(false);
+    for (const line of [
+      "GRANT SELECT; DROP TABLE t ON `shop`.* TO `app`@`10.%`",
+      "GRANT select ON `shop`.* TO `app`@`10.%`",
+      "GRANT SELECT (id) ON `shop`.`t` TO `app`@`10.%`",
+      "GRANT SELECT ON shop.* TO `app`@`10.%`",
+      "GRANT SELECT ON *.`t` TO `app`@`10.%`",
+      "GRANT SELECT ON `shop`.* TO `app`@`10.%` WITH GRANT OPTION; DROP USER x",
+      "GRANT SELECT ON `shop`.* TO `app`@`10.%` AND MORE",
+      "GRANT SELECT ON `shop`.`unterminated TO `app`@`10.%`",
+      "GRANT PROXY ON ''@'' TO `app`@`10.%` WITH GRANT OPTION",
+      "GRANT SELECT ON `shop`.* TO 'a\\'@'%'",
+    ]) {
+      expect(parseShowGrant(line, acct)).toBeNull();
+    }
     const g = mysqlAccess.parseGrants(app, { grants: ok(["Grants for app@10.%"], [["GRANT USAGE ON *.* TO `app`@`10.%`"], ["GRANT `readers`@`%` TO `app`@`10.%`"]]) });
     expect(g.grants).toHaveLength(1);
   });
   it("creates users and roles, and keeps granted roles active", () => {
-    const s = mysqlAccess.create(spec({ name: "svc", host: "10.%", password: "s3cret", attrs: { locked: true, defaultRoles: true }, connLimit: 5, memberOf: ["readers@%"] }), o.principals);
+    const s = mysqlAccess.create(spec({ name: "svc", host: "10.%", password: "s3cret", attrs: { locked: true, defaultRoles: true }, connLimit: 5, memberOf: [readers.id] }), o.principals);
     expect(sqls(s)).toEqual(["CREATE USER 'svc'@'10.%' IDENTIFIED BY 's3cret' WITH MAX_USER_CONNECTIONS 5 ACCOUNT LOCK", "GRANT 'readers'@'%' TO 'svc'@'10.%'", "ALTER USER 'svc'@'10.%' DEFAULT ROLE ALL"]);
     expect(displayOf(s)).not.toContain("s3cret");
     expect(() => mysqlAccess.create(spec({ name: "svc", password: "" }), [])).toThrow(/Password is required/);
@@ -275,5 +328,37 @@ describe("Redshift users, groups and roles", () => {
     });
     expect(g.grants.map((x) => [x.scope, x.object, x.privileges])).toEqual([["schema", "sales", ["USAGE"]], ["table", "sales.orders", ["SELECT", "INSERT"]]]);
     expect(sqls(g.grants[1].revoke!)).toEqual(['REVOKE ALL ON TABLE "sales"."orders" FROM GROUP "analysts"']);
+  });
+});
+
+describe("hardening", () => {
+  it("refuses a backslash in a PostgreSQL literal", () => {
+    expect(pgLiteral("o'brien")).toBe("'o''brien'");
+    expect(() => pgLiteral("a\\b")).toThrow(AccessSqlError);
+    const app = principal({ id: "app", name: "app", ref: "16384" });
+    expect(() => pgAccess.setPassword(app, "p\\w")).toThrow(/backslash/);
+    expect(() => pgAccess.create(spec({ name: "u", password: "p\\w" }), [])).toThrow(/backslash/);
+  });
+
+  it("records a change as a one-line summary that history never runs", () => {
+    for (const brk of ["\n", "\r", "\u0000", "\u001f", "\u007f", "\u0085", "\u2028", "\u2029"]) {
+      const sql = accessHistorySql(`Revoke privileges on shop.x${brk}DROP TABLE t; from ana@example.com`);
+      expect(sql).toBe("-- Roles & access: Revoke privileges on shop.x DROP TABLE t; from ana@example.com");
+      expect(isSummary(sql)).toBe(true);
+    }
+  });
+
+  it("keeps no server error in history for a change that held a password", () => {
+    const masked = pgAccess.setPassword(principal({ id: "app", name: "app", ref: "16384" }), "hunter2");
+    expect(accessHistoryError(masked, "syntax error near 'hunter2'")).not.toContain("hunter2");
+    expect(accessHistoryError(pgAccess.drop(principal({ id: "app", name: "app", ref: "16384" })), "role is in use")).toBe("role is in use");
+  });
+
+  it("spells out control and bidirectional characters for display only", () => {
+    expect(visibleText("a‮b\nc\u0000d⁦e")).toBe("a\\u{202E}b\\u{A}c\\u{0}d\\u{2066}e");
+    expect(visibleText("plain ana@example.com")).toBe("plain ana@example.com");
+    const s = pgAccess.drop(principal({ id: "x", name: "evil‮eman" }));
+    // What runs keeps the name exactly.
+    expect(s[0].sql).toBe('DROP ROLE "evil‮eman"');
   });
 });

@@ -8,7 +8,7 @@ import { tokenizeSql, type SqlTokenKind } from "../agent/sqlHighlight";
 import { Button, Dialog, EnvBadge, ErrorBox, IconButton, Input, Select } from "../ui";
 import { copyToClipboard } from "../ui/clipboard";
 import { FormField, Switch } from "../ui/formKit";
-import { AccessSqlError, displayOf, principalLabel, type AccessDialect, type Principal, type PrincipalKind, type PrivilegeTarget, type Stmt, type TargetType } from "./accessModel";
+import { AccessSqlError, displayOf, principalLabel, visibleText, type AccessDialect, type Principal, type PrincipalKind, type PrivilegeTarget, type Stmt, type TargetType } from "./accessModel";
 
 const TOKEN_CLASS: Record<SqlTokenKind, string> = { kw: "text-accent font-medium", str: "text-ok", num: "text-warn", com: "text-muted italic", text: "" };
 
@@ -443,7 +443,7 @@ export function ReviewSqlDialog({
       width="max-w-3xl"
       title={
         <span className="flex flex-wrap items-center gap-2">
-          <span>{title}</span>
+          <span>{visibleText(title)}</span>
           {environment && <EnvBadge env={environment} />}
         </span>
       }
@@ -480,7 +480,8 @@ export function ReviewSqlDialog({
             <div key={i} className={cn("border-l-2 py-1 pl-3 pr-2 whitespace-pre-wrap [overflow-wrap:anywhere]", failedIndex === i ? "border-danger" : /^(DROP|REVOKE)/i.test(s.display) ? "border-danger/60" : "border-border")}>
               {tokenizeSql(`${s.display};`).map((t, j) => (
                 <span key={j} className={TOKEN_CLASS[t.k]}>
-                  {t.v}
+                  {/* Shown with hidden characters spelled out; what runs is `s.sql`, unchanged. */}
+                  {visibleText(t.v)}
                 </span>
               ))}
             </div>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { collapseSql, dayKey, dayLabel, filterEntries, groupByDay, timeAgo } from "../historyModel";
+import { ACCESS_SUMMARY, TABLE_EDIT_SUMMARY, collapseSql, dayKey, dayLabel, filterEntries, groupByDay, isSummary, summaryLine, timeAgo } from "../historyModel";
 import type { HistoryEntry } from "../../../store/useHistoryStore";
 
 const at = (y: number, mo: number, d: number, h = 12, mi = 0) => new Date(y, mo - 1, d, h, mi).getTime();
@@ -56,5 +56,17 @@ describe("history model", () => {
 
   it("collapses whitespace for previews", () => {
     expect(collapseSql("select\n  a,\n\tb\n from t")).toBe("select a, b from t");
+  });
+
+  it("keeps summaries on one line and tells them from statements", () => {
+    const line = summaryLine(ACCESS_SUMMARY, "Drop role a\nDROP TABLE t;\u2028\u2029\u0085\u007f\u0000b");
+    expect(line).toBe("-- Roles & access: Drop role a DROP TABLE t;     b");
+    expect(line.split(/[\n\r\u0085\u2028\u2029]/)).toHaveLength(1);
+    expect(isSummary(line)).toBe(true);
+    expect(isSummary(summaryLine(TABLE_EDIT_SUMMARY, "1 update in s.t"))).toBe(true);
+    // Entries recorded before the fix, with a line break in the name, are still summaries.
+    expect(isSummary("-- Roles & access: Drop role x\nDROP TABLE t;")).toBe(true);
+    expect(isSummary("select 1")).toBe(false);
+    expect(isSummary("-- a comment\nselect 1")).toBe(false);
   });
 });
