@@ -1,6 +1,7 @@
 // "Copy as command": turn an inspected ValkeyValue back into commands that recreate it, plus small
 // display helpers shared by the inspector.
 import type { ValkeyValue } from "../../ipc/types";
+import { containsMasked, isMaskedCell, maskedDisplay } from "../grid/cellFormat";
 import { formatArgv, type ArgvPart } from "./argv";
 
 export function isBytesValue(v: unknown): v is { $bytes: string; len: number } {
@@ -20,6 +21,7 @@ export function toArg(v: unknown): ArgvPart {
 export function elementText(v: unknown): string {
   if (typeof v === "string") return v;
   if (isBytesValue(v)) return `‹bytes ${v.len}›`;
+  if (isMaskedCell(v)) return maskedDisplay(v);
   if (v === null || v === undefined) return "";
   if (typeof v === "object") {
     try {
@@ -69,8 +71,12 @@ export function streamEntries(value: unknown): StreamEntry[] {
   });
 }
 
-/** argv lists that recreate the value (and its TTL). Empty when the type cannot be expressed. */
+/**
+ * argv lists that recreate the value (and its TTL). Empty when the type cannot be expressed, and
+ * when any part of the value is masked personal data: running such commands would store the marker.
+ */
 export function recreateArgv(v: ValkeyValue): ArgvPart[][] {
+  if (containsMasked(v.value)) return [];
   const out: ArgvPart[][] = [];
   const key: ArgvPart = v.key;
   switch (v.keyType) {

@@ -89,6 +89,7 @@ export function switchEngine(p: ConnectionProfile, engine: EngineKind): Connecti
     host: p.host,
     environment: p.environment,
     aiDataAccess: p.aiDataAccess,
+    piiMasking: p.piiMasking,
     color: p.color,
     // Iceberg and Redshift have no SSH tunnel option: catalogs, object stores and AWS APIs are reached directly.
     tunnel: usesHostPort(engine) ? p.tunnel : null,

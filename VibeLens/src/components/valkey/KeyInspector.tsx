@@ -12,6 +12,8 @@ import { Chip, Segmented, SkeletonRows } from "../ui/wsKit";
 import { copyToClipboard } from "../ui/clipboard";
 import { cn } from "../../lib/cn";
 import { JsonTree } from "../json/JsonTree";
+import { containsMasked, isMaskedCell } from "../grid/cellFormat";
+import { MaskedChip } from "../grid/MaskedChip";
 import { BinaryView } from "../json/BinaryView";
 import { useInspectorStore, type InspectorTarget } from "./inspectorStore";
 import { VTable } from "./VTable";
@@ -79,6 +81,15 @@ function StringBody({ value }: { value: unknown }) {
 }
 
 function Body({ v }: { v: ValkeyValue }) {
+  // The whole value was masked (its key name says what it holds).
+  if (isMaskedCell(v.value)) {
+    return (
+      <div className="space-y-2 p-3">
+        <MaskedChip cell={v.value} />
+        <p className="text-[12px] text-muted">Masked personal data: the value never reached the app. Valkey values are masked by key and field names and by value patterns only, so names and street addresses in free text can be missed.</p>
+      </div>
+    );
+  }
   switch (v.keyType) {
     case "string":
       return <StringBody value={v.value} />;
@@ -209,7 +220,7 @@ export function KeyInspector({ target }: { target: InspectorTarget }) {
         </div>
         {v && (
           <div className="mt-2 flex items-center gap-2">
-            <Button size="sm" variant="secondary" disabled={!canCopy} onClick={() => void copyCommand()} title={canCopy ? "Copy commands that recreate this key" : "This type cannot be expressed as a command"}>
+            <Button size="sm" variant="secondary" disabled={!canCopy} onClick={() => void copyCommand()} title={canCopy ? "Copy commands that recreate this key" : v && containsMasked(v.value) ? "This value holds masked personal data, so it cannot be recreated from what is shown" : "This type cannot be expressed as a command"}>
               {copied ? <Check className="size-3.5 text-ok" /> : <Terminal className="size-3.5" />} Copy as command
             </Button>
             <Button size="sm" variant="ghost" onClick={() => void copyToClipboard(target.key)}>

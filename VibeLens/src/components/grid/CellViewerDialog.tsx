@@ -6,7 +6,8 @@ import { Segmented } from "../ui/wsKit";
 import { copyToClipboard } from "../ui/clipboard";
 import { JsonTree } from "../json/JsonTree";
 import { BinaryView } from "../json/BinaryView";
-import { cellKind, copyText, formatBytes, isTruncatedCell, type BytesCell } from "./cellFormat";
+import { cellKind, copyText, formatBytes, isMaskedCell, isTruncatedCell, MASKED_PLACEHOLDER, notingTruncated, type BytesCell } from "./cellFormat";
+import { MaskedChip } from "./MaskedChip";
 
 /** Parse text that looks like a JSON object/array; null otherwise. */
 function tryParseJson(s: string): unknown | null {
@@ -60,6 +61,16 @@ export function CellViewerDialog({
         ) : null}
       </div>
     );
+  else if (isMaskedCell(cell))
+    body = (
+      <div className="flex flex-col items-start gap-3">
+        <MaskedChip cell={cell} className="text-[12px]" />
+        <p role="note" className="text-[12px] leading-5 text-muted">
+          This value looks like personal data, so VibeLens masked it before it reached the app: the value itself is not here to show. Copies and exports carry the placeholder {MASKED_PLACEHOLDER}. Masking guards against accidental exposure; it can
+          be turned off in the connection&rsquo;s settings.
+        </p>
+      </div>
+    );
   else if (kind === "json") body = <JsonTree value={cell} defaultExpandDepth={2} className="h-[56vh] rounded-md border border-border bg-bg" />;
   else if (kind === "bytes") body = <div className="h-[56vh]"><BinaryView base64={(cell as BytesCell).$bytes} len={(cell as BytesCell).len} /></div>;
   else if (parsed !== null && mode === "tree") body = <JsonTree value={parsed} defaultExpandDepth={2} className="h-[56vh] rounded-md border border-border bg-bg" />;
@@ -99,7 +110,7 @@ export function CellViewerDialog({
               </Button>
             )
           ) : (
-            <Button variant="secondary" onClick={() => void copyToClipboard(kind === "json" ? JSON.stringify(cell, null, 2) : copyText(cell))}>
+            <Button variant="secondary" onClick={() => void copyToClipboard(kind === "json" ? JSON.stringify(notingTruncated(cell), null, 2) : copyText(cell))}>
               <Copy className="size-3.5" /> Copy value
             </Button>
           )}

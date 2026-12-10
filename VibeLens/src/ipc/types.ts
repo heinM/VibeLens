@@ -4,6 +4,8 @@ export type ProfileId = string;
 export type EngineKind = "postgres" | "valkey" | "iceberg" | "redshift" | "mysql";
 export type Environment = "dev" | "test" | "staging" | "prod";
 export type AiDataAccess = "none" | "schemaOnly" | "resultsWithApproval" | "results";
+/** Personal-data masking of results (default "mask"). Rust refuses "off" without a typed confirmation. */
+export type PiiMasking = "mask" | "off";
 export type TlsMode = "disable" | "require" | "verifyFull";
 
 export interface TlsConfig {
@@ -90,6 +92,7 @@ export interface ConnectionProfile {
   tunnel: TunnelConfig | null;
   environment: Environment;
   aiDataAccess: AiDataAccess;
+  piiMasking: PiiMasking;
   color: string | null;
   pg: PgOptions;
   valkey: ValkeyOptions;
@@ -362,8 +365,20 @@ export interface TruncatedCell {
   $truncated: { kind: "text" | "bytes" | "json" | "other"; bytes: number; preview: string };
 }
 
-/** int8/numeric/money arrive as strings; bytea as {$bytes, len}; json as embedded JSON; an oversized value as a `TruncatedCell`. */
-export type Cell = null | boolean | number | string | { $bytes: string; len: number } | TruncatedCell | unknown[] | Record<string, unknown>;
+/**
+ * Personal data masked in Rust before it reached the webview (`masking` in vibelens-core), when the
+ * connection's `piiMasking` is `"mask"`. `kind` is a short label ("email", "card number"); `hint` is
+ * null or a partial that cannot rebuild the value (an e-mail domain, the last four digits, "in text").
+ * Like `TruncatedCell` it is not the value: never write it back, compare with it in SQL, or export it
+ * as data. It can also appear inside JSON values. Use `isMaskedCell` / `findMasked` from
+ * `components/grid/cellFormat`.
+ */
+export interface MaskedCell {
+  $masked: { kind: string; hint: string | null };
+}
+
+/** int8/numeric/money arrive as strings; bytea as {$bytes, len}; json as embedded JSON; an oversized value as a `TruncatedCell`; masked personal data as a `MaskedCell`. */
+export type Cell = null | boolean | number | string | { $bytes: string; len: number } | TruncatedCell | MaskedCell | unknown[] | Record<string, unknown>;
 
 export type QueryEvent =
   | { type: "started"; queryId: string; statementCount: number }

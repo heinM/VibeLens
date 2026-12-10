@@ -3,7 +3,8 @@ import type { Environment } from "../../../ipc/types";
 import { cn } from "../../../lib/cn";
 import { Input } from "../../ui";
 import { IcebergGlyph } from "../../iceberg/IcebergGlyph";
-import { FormField, Notice, NumberField, RadioCards, SegmentedControl, invalidRing } from "../../ui/formKit";
+import { FormField, Notice, NumberField, RadioCards, SegmentedControl, Switch, invalidRing } from "../../ui/formKit";
+import { PII_MASKING_HINT, PII_MASKING_OFF_WARNING } from "../piiMasking";
 import { usesHostPort } from "../../../lib/defaults";
 import { switchEngine } from "../draft";
 import type { SectionProps } from "./types";
@@ -17,7 +18,7 @@ const ENV_DOT: Record<Environment, string> = {
 
 const SWATCHES = ["#5eead4", "#60a5fa", "#a78bfa", "#f472b6", "#fb923c", "#facc15", "#4ade80", "#94a3b8"];
 
-export function GeneralSection({ profile, editing, patch, patchIceberg, err }: SectionProps) {
+export function GeneralSection({ profile, editing, original, patch, patchIceberg, err }: SectionProps) {
   const ice = profile.iceberg;
   return (
     <div className="space-y-5">
@@ -129,6 +130,20 @@ export function GeneralSection({ profile, editing, patch, patchIceberg, err }: S
               : "Production: use a least-privilege database role for anything the AI agent touches. The agent\u2019s read-only check is a safety net, not a security boundary."}
         </Notice>
       )}
+
+      <div className="space-y-2">
+        <Switch
+          checked={profile.piiMasking !== "off"}
+          onChange={(on) => patch((p) => ({ ...p, piiMasking: on ? "mask" : "off" }))}
+          label="Mask personal data"
+          description={PII_MASKING_HINT}
+        />
+        {profile.piiMasking === "off" && (
+          <Notice tone="warn">
+            Masking is off: {PII_MASKING_OFF_WARNING} {original?.piiMasking !== "off" ? "Saving asks you to type the connection name." : ""}
+          </Notice>
+        )}
+      </div>
 
       <FormField label="Colour" optional hint="Tints this connection in the sidebar and tabs. Defaults to the environment colour.">
         <div className="flex flex-wrap items-center gap-1.5" role="radiogroup" aria-label="Connection colour">

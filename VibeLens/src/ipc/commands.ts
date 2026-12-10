@@ -22,7 +22,9 @@ export const api = {
   /** password / sshSecret: undefined = keep, "" = delete, value = store in OS keychain */
   /** icebergSecret: REST bearer token / OAuth2 client secret / SQL-catalog DB password.
    *  s3Keys: static S3 keys for storage kind "s3Static".
-   *  engineSecret: Trino / Spark (Livy) password or bearer token. Same keep/delete semantics as password. */
+   *  engineSecret: Trino / Spark (Livy) password or bearer token. Same keep/delete semantics as password.
+   *  confirmed: the user typed the connection name to turn personal-data masking off. Without it Rust
+   *  refuses that change with `confirm_required`. */
   saveProfile: (
     profile: T.ConnectionProfile,
     password?: string,
@@ -31,8 +33,10 @@ export const api = {
     s3Keys?: { accessKeyId: string; secretAccessKey: string },
     forgetHostKey?: boolean,
     engineSecret?: string,
+    confirmed?: boolean,
   ) =>
     invoke<T.ConnectionProfile>("save_profile", {
+      confirmed: confirmed ?? null,
       forgetHostKey,
       profile,
       password: password ?? null,

@@ -8,6 +8,7 @@ import { useUIStore } from "../../store/useUIStore";
 import { Button, ConfirmDialog, Dialog, EmptyState, EnvBadge, ErrorBox, Spinner } from "../ui";
 import { FocusScope } from "../ui/formKit";
 import { aiAccessMeta } from "./aiAccess";
+import { PII_MASKING_OFF_WARNING } from "./piiMasking";
 import { cleanProfile, draftErrors, icebergSecretArgs, initialDraft, reconcileDraft, missingIcebergSecrets, secretArgs, testEngineSecretArg, testPasswordArg, type Draft, type S3KeysEdit, type SecretEdit } from "./draft";
 import { HostKeyTrustDialog } from "./HostKeyDialog";
 import { isHostKeyFingerprint, withTrustedHostKey } from "./hostKey";
@@ -109,11 +110,13 @@ function WizardForm({ existing, others }: { existing: ConnectionProfile | null; 
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<ErrorPayload | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  /** Rust's reason when saving would turn masking off, while the typed confirmation is open. */
+  const [confirmUnmask, setConfirmUnmask] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   /** The key an unpinned SSH host presented to the last Test, while the user is looking at it. */
   const [keyToCheck, setKeyToCheck] = useState<PresentedHostKey | null>(null);
   const confirmingRef = useRef(false);
-  confirmingRef.current = confirmDelete || keyToCheck !== null;
+  confirmingRef.current = confirmDelete || keyToCheck !== null || confirmUnmask !== null;
   const testSeq = useRef(0);
 
   const editing = existing != null;
@@ -236,7 +239,8 @@ function WizardForm({ existing, others }: { existing: ConnectionProfile | null; 
     void runTest(next);
   };
 
-  const save = async () => {
+  /** `confirmed`: the user typed the connection name to turn personal-data masking off. */
+  const save = async (confirmed = false) => {
     if (!checkValid()) return;
     setSaving(true);
     setSaveError(null);
@@ -244,12 +248,15 @@ function WizardForm({ existing, others }: { existing: ConnectionProfile | null; 
       const { password, sshSecret } = secretArgs(existing, draft);
       const { icebergSecret, s3Keys, engineSecret } = icebergSecretArgs(existing, draft);
       const forgetHostKey = !!existing?.tunnel?.knownHostFingerprint && !profile.tunnel?.knownHostFingerprint;
-      await api.saveProfile(cleanProfile(profile), password, sshSecret, icebergSecret, s3Keys, forgetHostKey, engineSecret);
+      await api.saveProfile(cleanProfile(profile), password, sshSecret, icebergSecret, s3Keys, forgetHostKey, engineSecret, confirmed);
       await qc.invalidateQueries({ queryKey: ["profiles"] });
       closeWizard();
     } catch (e) {
-      setSaveError(asError(e));
+      const err = asError(e);
       setSaving(false);
+      // Rust refuses to turn masking off without a typed confirmation: ask, then save again.
+      if (err.code === "confirm_required" && !confirmed) setConfirmUnmask(err.message);
+      else setSaveError(err);
     }
   };
 
@@ -389,6 +396,26 @@ function WizardForm({ existing, others }: { existing: ConnectionProfile | null; 
         </FocusScope>
       </Dialog>
       <HostKeyTrustDialog hostKey={keyToCheck} connectionName={profile.name.trim() || null} trustLabel="Trust and test again" onTrust={trustTestedKey} onCancel={() => setKeyToCheck(null)} />
+      <ConfirmDialog
+        open={confirmUnmask !== null}
+        title="Turn off personal-data masking"
+        danger
+        confirmText="Turn masking off and save"
+        requireTyping={profile.name.trim()}
+        onCancel={() => setConfirmUnmask(null)}
+        onConfirm={() => {
+          setConfirmUnmask(null);
+          void save(true);
+        }}
+        body={
+          <FocusScope className="space-y-3">
+            <p data-autofocus tabIndex={-1} className="outline-none">
+              {confirmUnmask}
+            </p>
+            <p className="text-muted">{PII_MASKING_OFF_WARNING}</p>
+          </FocusScope>
+        }
+      />
       <ConfirmDialog
         open={confirmDelete}
         title="Delete connection"

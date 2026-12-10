@@ -4,6 +4,7 @@ import { useAppInfo } from "../../hooks/useAppInfo";
 import { useConnectionStatus } from "../../hooks/useConnectionStatus";
 import { useProfile } from "../../hooks/useProfiles";
 import { EnvBadge } from "../ui";
+import { isMasking, MaskingChip } from "../connections/piiMasking";
 import { Chip, StatusDot, connectionLabel } from "../ui/wsKit";
 
 export function StatusBar() {
@@ -26,6 +27,7 @@ export function StatusBar() {
           {activeDatabase && <span className="font-mono">{activeDatabase}</span>}
           {state === "connected" && status?.serverVersion && <span className="truncate font-mono" title={status.serverVersion}>{status.serverVersion}</span>}
           {status?.tunneled && state === "connected" && <Chip>SSH tunnel</Chip>}
+          {isMasking(profile) && <MaskingChip />}
         </div>
       ) : (
         <span>No connection selected</span>

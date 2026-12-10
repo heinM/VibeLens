@@ -7,9 +7,10 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, type Ke
 import { columnResizingFeature, columnSizingFeature, tableFeatures, useTable, type ColumnDef } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, Braces, ChevronDown } from "lucide-react";
-import type { Cell, ColumnMeta } from "../../ipc/types";
+import type { Cell, ColumnMeta, MaskedCell } from "../../ipc/types";
 import { cn } from "../../lib/cn";
 import { cellKind, displayText, estimateColumnWidth, isNumericType, type BytesCell, type CellRange } from "./cellFormat";
+import { MaskedChip } from "./MaskedChip";
 
 export interface GridSelection {
   anchor: { r: number; c: number };
@@ -98,6 +99,8 @@ function renderCell(cell: Cell, numeric: boolean, onExpand: (() => void) | null)
           {displayText(cell)}
         </span>
       );
+    case "masked":
+      return <MaskedChip cell={cell as MaskedCell} />;
     case "json":
       return (
         <span className="flex items-center gap-1 text-sky-700 dark:text-sky-300">
