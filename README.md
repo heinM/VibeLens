@@ -215,6 +215,12 @@ agent › Written. Review it in the new tab; it batches the backfill in 10k-row 
 
 <sub>What the agent may see is set per connection.</sub>
 
+**Personal data is masked by default.** On every connection, values that look like personal data are replaced in Rust before they reach the screen, copies and exports, or the AI assistant: e-mail addresses, `+`-prefixed phone numbers, payment cards (Luhn), IBANs (mod 97), South African ID numbers (birth date and Luhn), dashed US SSNs, IP addresses, JWTs, vendor-prefixed API keys, private keys and password hashes, wherever they appear (also inside text and JSON), plus every value in a column whose name says it holds personal data (`email`, `phone`, `first_name`, `id_number`, `date_of_birth`, `address`, `card_number`, `password`, …; `address_id` or `email_sent_at` are not). A masked cell shows as a muted chip such as *masked · email …@example.com*, copies and exports carry `‹masked›`, and the table editor will not edit, filter on or write a masked value (a row whose primary key is masked is read-only). Valkey values are masked by key and hash-field names and by value patterns. Error messages are scrubbed of the values they quote. The Roles & access tab's catalog reads keep role names, which are often e-mail addresses.
+
+To turn it off for one connection, switch off **Mask personal data** in its General settings and type the connection's name to confirm; Rust refuses the change without that confirmation and records it (time, connection, on or off; no data) in `audit.jsonl` in the config directory. Turning it back on needs no confirmation.
+
+This guards against accidental exposure; **it is not access control.** The database still filters, joins and sorts on the real values, so `WHERE email = '…'`, casts or string functions in your own SQL can reveal what a mask hides, and detection misses what it does not recognise (a person's name in a column called `notes`, phone numbers without `+`). Valkey key names are not masked.
+
 **Where secrets live:**
 
 | Secret | Stored |
@@ -457,6 +463,7 @@ README screenshots are rendered from the real UI with a demo stand-in for the ba
 - **No SSM Session Manager port forwarding yet**; it's the top V1.1 item.
 - Identity Center sign-in uses the **device-code** grant. Authorization code + PKCE (the AWS CLI's current default) is planned.
 - Results are capped at `maxRows` (100k by default) rather than using server-side cursors.
+- **Personal-data masking is pattern- and name-based** and works on result sets only: an alias (`SELECT email AS x`) keeps it masked only when the values themselves are recognisable, names and street addresses are caught by column name alone, and your own SQL can still filter on the real values. It has not yet been tested against live databases.
 - A single value over 1 MiB (Postgres, local Iceberg engine) is shown cut, with its real size. It cannot be edited, and copies and exports carry a note instead of it. To read more of it, select a part with SQL (`substr`, `->>`). There is no "load full value" yet.
 - **Linux** builds (`.deb`, `.AppImage`) run but have no keychain backend; secrets are kept in memory only, and the app shows a warning.
 - **Windows** builds compile in CI but haven't had a manual test pass yet. Treat the first Windows release as a beta.
