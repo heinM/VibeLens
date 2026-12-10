@@ -1511,6 +1511,8 @@ fn connection_signature(profile: &ConnectionProfile) -> String {
     p.updated_at = None;
     p.environment = Environment::default();
     p.ai_data_access = AiDataAccess::default();
+    // Masking is applied to results after they are read, so toggling it keeps the live pool.
+    p.pii_masking = PiiMasking::default();
     p.pg.idle_disconnect_secs = 0;
     p.valkey.idle_disconnect_secs = 0;
     p.mysql.idle_disconnect_secs = 0;
@@ -1735,6 +1737,21 @@ impl AppToolBackend {
         })
     }
 
+    /// Whether results from this connection are masked for the model. A profile that cannot be
+    /// read counts as masked.
+    fn masks(&self, profile_id: &str) -> bool {
+        self.masking_delimiter(profile_id).is_some()
+    }
+
+    /// The Valkey key delimiter when this connection's values are masked, else `None`.
+    fn masking_delimiter(&self, profile_id: &str) -> Option<String> {
+        match self.connections.profiles().get(profile_id) {
+            Ok(p) if !p.pii_masking.is_masked() => None,
+            Ok(p) => Some(p.valkey.key_delimiter),
+            Err(_) => Some(":".into()),
+        }
+    }
+
     /// `execute_sql` for one engine, stopped by `cancel`.
     async fn execute_sql_inner(
         &self,
@@ -1821,7 +1838,7 @@ impl ToolBackend for AppToolBackend {
             .execute_sql_inner(profile_id, database, sql, read_only, max_rows, &script)
             .await;
         timer.abort();
-        match res {
+        let res = match res {
             Err(CoreError::Cancelled) if !cancel.is_cancelled() && script.is_cancelled() => {
                 Err(CoreError::Timeout(format!(
                     "the script did not finish within {} seconds; it was cancelled",
@@ -1829,6 +1846,18 @@ impl ToolBackend for AppToolBackend {
                 )))
             }
             other => other,
+        };
+        // Masking follows the stored profile, read after the run so a change made while the
+        // statement ran applies. The agent never gets the catalog-read exemption.
+        if !self.masks(profile_id) {
+            return res;
+        }
+        match res {
+            Ok(mut r) => {
+                crate::masking::mask_result(&mut r);
+                Ok(r)
+            }
+            Err(e) => Err(crate::masking::scrub_error(e)),
         }
     }
 
@@ -1894,7 +1923,17 @@ impl ToolBackend for AppToolBackend {
 
     async fn valkey_get(&self, profile_id: &str, db: u8, key: &str) -> Result<ValkeyValue> {
         let handle = self.connections.valkey(profile_id).await?;
-        handle.get_value(db, key, AGENT_VALKEY_MAX_ITEMS).await
+        let res = handle.get_value(db, key, AGENT_VALKEY_MAX_ITEMS).await;
+        let Some(delimiter) = self.masking_delimiter(profile_id) else {
+            return res;
+        };
+        match res {
+            Ok(mut v) => {
+                crate::masking::mask_valkey_value(&mut v, &delimiter);
+                Ok(v)
+            }
+            Err(e) => Err(crate::masking::scrub_error(e)),
+        }
     }
 
     async fn valkey_is_write(&self, profile_id: &str, argv: &[String]) -> Result<bool> {
@@ -1910,7 +1949,13 @@ impl ToolBackend for AppToolBackend {
         allow_write: bool,
     ) -> Result<CommandOutcome> {
         let handle = self.connections.valkey(profile_id).await?;
-        handle.command(db, argv, allow_write).await
+        let masking = self.masking_delimiter(profile_id);
+        let res = handle.command(db, argv.clone(), allow_write).await;
+        let Some(delimiter) = masking else {
+            return res;
+        };
+        res.map(|o| crate::masking::mask_valkey_outcome(&argv, o, &delimiter))
+            .map_err(crate::masking::scrub_error)
     }
 
     async fn describe_iceberg_table(
@@ -2048,6 +2093,7 @@ mod tests {
             tunnel: None,
             environment: Environment::Dev,
             ai_data_access: AiDataAccess::default(),
+            pii_masking: Default::default(),
             color: None,
             pg: PgOptions::default(),
             valkey: ValkeyOptions::default(),
@@ -2097,6 +2143,7 @@ mod tests {
         b.updated_at = Some(Utc::now());
         b.environment = Environment::Prod;
         b.ai_data_access = AiDataAccess::None;
+        b.pii_masking = PiiMasking::Off;
         if let Some(TunnelConfig::Ssh {
             known_host_fingerprint,
             ..

@@ -190,6 +190,9 @@ pub(super) fn build_system_prompt(
             if p.environment == Environment::Prod {
                 s.push_str("  This is a PRODUCTION connection.\n");
             }
+            if p.pii_masking.is_masked() {
+                s.push_str("  Personal data in results from this connection is masked by VibeLens: a value shown as [masked <kind>] (or a {\"$masked\": …} object) is a placeholder, not data. Do not use it in SQL, and do not try to reveal the value with casts, functions or filters.\n");
+            }
             if p.engine == EngineKind::Iceberg {
                 s.push_str(&iceberg_notes(p));
             }
@@ -265,6 +268,7 @@ mod tests {
             tunnel: None,
             environment: env,
             ai_data_access: access,
+            pii_masking: Default::default(),
             color: None,
             pg: Default::default(),
             valkey: Default::default(),

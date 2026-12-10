@@ -102,6 +102,7 @@ fn conn(auth: AuthMethod) -> ConnectionProfile {
         tunnel: None,
         environment: Default::default(),
         ai_data_access: Default::default(),
+        pii_masking: Default::default(),
         color: None,
         pg: Default::default(),
         valkey: Default::default(),

@@ -10324,6 +10324,7 @@ dependencies = [
  "objc2",
  "quick-xml 0.42.0",
  "redis",
+ "regex",
  "reqwest 0.12.28",
  "reqwest 0.13.5",
  "russh",
