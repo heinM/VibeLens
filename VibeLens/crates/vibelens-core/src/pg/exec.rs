@@ -887,7 +887,7 @@ impl PooledConn {
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(async move {
-                    match shared.reset_session(&obj.client).await {
+                    match shared.reset_session(&obj).await {
                         Ok(()) => obj.reset_done = true,
                         Err(e) => {
                             tracing::debug!(error = %e, "discarding pooled connection");

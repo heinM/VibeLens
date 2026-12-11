@@ -2,6 +2,7 @@
 // deleted rows, all immutable so undo / redo is just a stack of snapshots. Rows are identified by
 // their primary-key values, so pending changes survive paging, sorting and filtering.
 import type { Cell } from "../../ipc/types";
+import { TABLE_EDIT_SUMMARY, summaryLine } from "../history/historyModel";
 import { buildDelete, buildInsert, buildUpdate, cellEquals, quoteLiteral, type TableTarget } from "./sqlGen";
 
 export type RowKey = string;
@@ -171,9 +172,8 @@ export function buildApplyScript(target: TableTarget, p: PendingState): ApplyScr
 export function describeTableEdit(counts: Pick<PendingCounts, "updates" | "inserts" | "deletes">, schema: string, name: string): string {
   const part = (n: number, one: string, many: string) => (n > 0 ? [`${n} ${n === 1 ? one : many}`] : []);
   const parts = [...part(counts.updates, "update", "updates"), ...part(counts.inserts, "insert", "inserts"), ...part(counts.deletes, "delete", "deletes")];
-  // Names are user data too (and can contain newlines): keep the summary on one comment line.
-  const where = `${schema}.${name}`.replace(/[\r\n]+/g, " ");
-  return `-- Table edit: ${parts.length > 0 ? parts.join(", ") : "no changes"} in ${where}`;
+  // Names come from the server and can contain line breaks: summaryLine keeps it one comment line.
+  return summaryLine(TABLE_EDIT_SUMMARY, `${parts.length > 0 ? parts.join(", ") : "no changes"} in ${schema}.${name}`);
 }
 
 export interface MissingRequired {

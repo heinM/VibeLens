@@ -129,6 +129,7 @@ mod tests {
             tunnel: None,
             environment: Environment::Dev,
             ai_data_access: AiDataAccess::default(),
+            pii_masking: Default::default(),
             color: None,
             pg: Default::default(),
             valkey: Default::default(),

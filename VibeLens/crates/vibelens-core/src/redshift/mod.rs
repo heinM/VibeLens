@@ -29,9 +29,12 @@
 
 mod cells;
 mod check;
+mod direct;
 mod engine;
+mod entra;
 mod lex;
 mod validate;
+mod wire;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -40,6 +43,7 @@ use aws_credential_types::provider::SharedCredentialsProvider;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub use entra::UrlOpener;
 pub use validate::validate_options;
 
 use crate::error::{CoreError, Result};
@@ -61,13 +65,32 @@ macro_rules! with_target {
         // `iamIdentity` sends neither a database user nor a secret: the Data API then uses
         // GetClusterCredentialsWithIAM / redshift-serverless:GetCredentials for the caller.
         match &$opts.auth {
-            $crate::model::RedshiftAuth::IamIdentity => req,
+            // A direct connection never builds a Data API request (see `Backend`).
+            $crate::model::RedshiftAuth::IamIdentity
+            | $crate::model::RedshiftAuth::EntraBrowser { .. } => req,
             $crate::model::RedshiftAuth::DbUser { db_user } => req.db_user(db_user.trim()),
             $crate::model::RedshiftAuth::Secret { secret_arn } => req.secret_arn(secret_arn.trim()),
         }
     }};
 }
 pub(crate) use with_target;
+
+static URL_OPENER: std::sync::OnceLock<UrlOpener> = std::sync::OnceLock::new();
+
+/// How a Microsoft Entra sign-in opens the browser. The application shell sets it once at
+/// startup; a second call is ignored.
+pub fn set_url_opener(open: UrlOpener) {
+    let _ = URL_OPENER.set(open);
+}
+
+/// The opener the shell registered, for [`RedshiftEngine::new_direct`].
+pub fn url_opener() -> Result<UrlOpener> {
+    URL_OPENER.get().cloned().ok_or_else(|| {
+        CoreError::Other(
+            "this build cannot open a browser, which a Microsoft Entra sign-in needs".into(),
+        )
+    })
+}
 
 /// Most items any listing returns (databases, schemas, tables, columns).
 const MAX_LIST_ITEMS: usize = 10_000;
@@ -105,9 +128,19 @@ impl Default for RedshiftTiming {
 }
 
 /// `Redshift · {cluster or workgroup} · {database} · {region} · {who}`: the status line and the
-/// agent's approval card. Built from the profile, never from anything a server or the model
+/// agent's approval card (a direct connection has no region to show). Built from the profile, never from anything a server or the model
 /// said. `{who}` is `as the IAM identity`, `as {db user}` or `via secret {name}`.
 pub fn describe_target(o: &RedshiftOptions, database: &str) -> String {
+    if let RedshiftAuth::EntraBrowser { host, .. } = &o.auth {
+        // The first label of the endpoint is the cluster or workgroup name.
+        let host = host.trim();
+        let place = host.split('.').next().unwrap_or(host);
+        return format!(
+            "Redshift · {place} · {} · {}",
+            database.trim(),
+            auth_text(&o.auth)
+        );
+    }
     let place = match &o.target {
         RedshiftTarget::Provisioned { cluster_identifier } => cluster_identifier.trim(),
         RedshiftTarget::Serverless { workgroup_name } => workgroup_name.trim(),
@@ -134,6 +167,10 @@ fn auth_text(a: &RedshiftAuth) -> String {
         RedshiftAuth::Secret { secret_arn } => {
             format!("via secret {}", secret_display_name(secret_arn))
         }
+        RedshiftAuth::EntraBrowser {
+            pgproxy: Some(_), ..
+        } => "through PGProxy, signed in with Microsoft Entra".to_string(),
+        RedshiftAuth::EntraBrowser { .. } => "signed in with Microsoft Entra".to_string(),
     }
 }
 
@@ -163,6 +200,13 @@ fn secret_display_name(arn: &str) -> String {
 /// production guard, so the same rules apply before anyone is asked.
 pub fn check_script(sql: &str) -> Result<()> {
     check::check_script(&crate::sql::split_statements(sql))
+}
+
+/// `Err` with the reason when a read-only run refuses `sql` (what [`RedshiftEngine`] checks
+/// before a read-only script is sent).
+#[cfg(test)]
+pub(crate) fn read_only_check(sql: &str) -> Result<()> {
+    check::check_read_only(&crate::sql::split_statements(sql))
 }
 
 /// The first function call in `sql` that a Redshift read-only run refuses (not a built-in known
@@ -200,13 +244,22 @@ pub fn effective_database(o: &RedshiftOptions, requested: Option<&str>) -> Strin
         .to_string()
 }
 
+/// Where statements go.
+#[derive(Clone)]
+enum Backend {
+    /// The Redshift Data API, signed with the profile's AWS identity.
+    DataApi(aws_sdk_redshiftdata::Client),
+    /// A direct connection to the endpoint, signed in with Microsoft Entra.
+    Direct(std::sync::Arc<direct::Direct>),
+}
+
 pub struct RedshiftEngine {
     opts: RedshiftOptions,
     /// Kept only to rebuild the client for an endpoint override (test builds).
     #[cfg(any(test, feature = "test-util"))]
-    creds: SharedCredentialsProvider,
+    creds: Option<SharedCredentialsProvider>,
     timing: RedshiftTiming,
-    client: aws_sdk_redshiftdata::Client,
+    backend: Backend,
 }
 
 impl RedshiftEngine {
@@ -214,13 +267,35 @@ impl RedshiftEngine {
     /// client for the regional Data API endpoint. Makes no request.
     pub fn new(opts: RedshiftOptions, creds: SharedCredentialsProvider) -> Result<Self> {
         validate_options(&opts)?;
+        if opts.auth.is_direct() {
+            return Err(CoreError::Invalid(
+                "a Microsoft Entra sign-in connects to the endpoint directly, not through the \
+                 Data API"
+                    .into(),
+            ));
+        }
         let client = engine::build_client(&opts.aws.region, &creds, None);
         Ok(Self {
             opts,
             #[cfg(any(test, feature = "test-util"))]
-            creds,
+            creds: Some(creds),
             timing: RedshiftTiming::default(),
-            client,
+            backend: Backend::DataApi(client),
+        })
+    }
+
+    /// An engine for a profile that signs in with Microsoft Entra in the browser
+    /// ([`RedshiftAuth::EntraBrowser`]) and connects to the endpoint directly. `open` opens the
+    /// sign-in page. Validates `opts`; makes no connection and opens nothing yet.
+    pub fn new_direct(opts: RedshiftOptions, open: UrlOpener) -> Result<Self> {
+        validate_options(&opts)?;
+        let direct = direct::Direct::new(&opts, open)?;
+        Ok(Self {
+            opts,
+            #[cfg(any(test, feature = "test-util"))]
+            creds: None,
+            timing: RedshiftTiming::default(),
+            backend: Backend::Direct(std::sync::Arc::new(direct)),
         })
     }
 
@@ -232,7 +307,13 @@ impl RedshiftEngine {
     #[must_use]
     pub fn with_endpoint_url(mut self, url: impl Into<String>) -> Self {
         let url = url.into();
-        self.client = engine::build_client(&self.opts.aws.region, &self.creds, Some(&url));
+        if let Some(creds) = &self.creds {
+            self.backend = Backend::DataApi(engine::build_client(
+                &self.opts.aws.region,
+                creds,
+                Some(&url),
+            ));
+        }
         self
     }
 
@@ -252,12 +333,17 @@ impl RedshiftEngine {
         describe_target(&self.opts, &self.opts.database)
     }
 
-    fn session(&self) -> engine::Session<'_> {
+    fn session<'a>(&'a self, client: &'a aws_sdk_redshiftdata::Client) -> engine::Session<'a> {
         engine::Session {
-            client: &self.client,
+            client,
             opts: &self.opts,
             timing: &self.timing,
         }
+    }
+
+    /// How long a catalog read over a direct connection may take.
+    fn catalog_limit(&self) -> Duration {
+        self.timing.metadata_timeout
     }
 
     fn database(&self, requested: Option<&str>) -> Result<String> {
@@ -295,9 +381,17 @@ impl RedshiftEngine {
         let t0 = Instant::now();
         let end = match self.database(database) {
             Ok(db) => {
-                self.session()
-                    .run(&statements, &db, &opts, &cancel, &tx)
-                    .await
+                run_script(
+                    &self.backend,
+                    &self.opts,
+                    &self.timing,
+                    &statements,
+                    &db,
+                    &opts,
+                    &cancel,
+                    &tx,
+                )
+                .await
             }
             Err(error) => engine::End::Failed {
                 statement_index: None,
@@ -340,18 +434,23 @@ impl RedshiftEngine {
         let db = self.database(database)?;
         let run_cancel = cancel.child_token();
         let _cancel_on_drop = CancelOnDrop(run_cancel.clone());
-        let client = self.client.clone();
+        let backend = self.backend.clone();
         let ropts = self.opts.clone();
         let timing = self.timing;
         let task = tokio::spawn(async move {
-            let session = engine::Session {
-                client: &client,
-                opts: &ropts,
-                timing: &timing,
-            };
             let (tx, mut rx) = mpsc::channel::<QueryEvent>(32);
             let runner = async {
-                let end = session.run(&statements, &db, &opts, &run_cancel, &tx).await;
+                let end = run_script(
+                    &backend,
+                    &ropts,
+                    &timing,
+                    &statements,
+                    &db,
+                    &opts,
+                    &run_cancel,
+                    &tx,
+                )
+                .await;
                 drop(tx);
                 end
             };
@@ -380,10 +479,14 @@ impl RedshiftEngine {
     /// passes it works. Used by connect and test.
     pub async fn ping(&self) -> Result<()> {
         let db = self.database(None)?;
+        let client = match &self.backend {
+            Backend::DataApi(c) => c,
+            Backend::Direct(d) => return d.ping(&db).await,
+        };
         let cancel = CancellationToken::new();
-        self.session()
+        self.session(client)
             .call(&cancel, "ListDatabases", true, || {
-                let req = self.client.list_databases().max_results(1);
+                let req = client.list_databases().max_results(1);
                 with_target!(req, self.opts, &db).send()
             })
             .await
@@ -396,14 +499,18 @@ impl RedshiftEngine {
     /// Databases of the cluster or workgroup (`ListDatabases`, paginated and bounded).
     pub async fn list_databases(&self) -> Result<Vec<String>> {
         let db = self.database(None)?;
-        let session = self.session();
+        let client = match &self.backend {
+            Backend::DataApi(c) => c,
+            Backend::Direct(d) => return d.list_databases(&db, self.catalog_limit()).await,
+        };
+        let session = self.session(client);
         let cancel = CancellationToken::new();
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
             let page = session
                 .call(&cancel, "ListDatabases", true, || {
-                    let req = self.client.list_databases().set_next_token(token.clone());
+                    let req = client.list_databases().set_next_token(token.clone());
                     with_target!(req, self.opts, &db).send()
                 })
                 .await
@@ -424,14 +531,18 @@ impl RedshiftEngine {
     /// Schemas of `database` (default: the profile's), `ListSchemas`, paginated and bounded.
     pub async fn list_schemas(&self, database: Option<&str>) -> Result<Vec<String>> {
         let db = self.database(database)?;
-        let session = self.session();
+        let client = match &self.backend {
+            Backend::DataApi(c) => c,
+            Backend::Direct(d) => return d.list_schemas(&db, self.catalog_limit()).await,
+        };
+        let session = self.session(client);
         let cancel = CancellationToken::new();
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
             let page = session
                 .call(&cancel, "ListSchemas", true, || {
-                    let req = self.client.list_schemas().set_next_token(token.clone());
+                    let req = client.list_schemas().set_next_token(token.clone());
                     with_target!(req, self.opts, &db).send()
                 })
                 .await
@@ -470,7 +581,15 @@ impl RedshiftEngine {
     ) -> Result<(Vec<RedshiftTableRef>, bool)> {
         let db = self.database(database)?;
         validate::object_name_ok("schema", schema)?;
-        let session = self.session();
+        let client = match &self.backend {
+            Backend::DataApi(c) => c,
+            Backend::Direct(d) => {
+                return d
+                    .list_tables(&db, schema, limit, self.catalog_limit())
+                    .await;
+            }
+        };
+        let session = self.session(client);
         let cancel = CancellationToken::new();
         let mut out = Vec::new();
         let mut token: Option<String> = None;
@@ -480,8 +599,7 @@ impl RedshiftEngine {
                 .call(&cancel, "ListTables", true, || {
                     // `SchemaPattern` is a LIKE pattern; `_` and `%` in a name match more than the
                     // name, so the answer is filtered to the exact schema below.
-                    let req = self
-                        .client
+                    let req = client
                         .list_tables()
                         .schema_pattern(schema)
                         .set_next_token(token.clone());
@@ -547,7 +665,13 @@ impl RedshiftEngine {
     ) -> Result<(HashMap<String, Vec<RedshiftColumn>>, bool)> {
         let db = self.database(database)?;
         validate::object_name_ok("schema", schema)?;
-        let session = self.session();
+        let client = match &self.backend {
+            Backend::DataApi(c) => c,
+            Backend::Direct(d) => {
+                return d.columns(&db, schema, table, self.catalog_limit()).await;
+            }
+        };
+        let session = self.session(client);
         let cancel = CancellationToken::new();
         let mut out: HashMap<String, Vec<RedshiftColumn>> = HashMap::new();
         let mut count = 0usize;
@@ -555,8 +679,7 @@ impl RedshiftEngine {
         for _ in 0..MAX_LIST_PAGES {
             let page = session
                 .call(&cancel, "DescribeTable", true, || {
-                    let req = self
-                        .client
+                    let req = client
                         .describe_table()
                         .schema(schema)
                         .set_table(table.map(str::to_string))
@@ -683,6 +806,33 @@ impl RedshiftEngine {
             tables,
             truncated,
         })
+    }
+}
+
+/// Runs `statements` on whichever path the engine uses. Free of `&RedshiftEngine` so a spawned
+/// task can own what it needs.
+#[allow(clippy::too_many_arguments)]
+async fn run_script(
+    backend: &Backend,
+    ropts: &RedshiftOptions,
+    timing: &RedshiftTiming,
+    statements: &[String],
+    database: &str,
+    opts: &ExecOptions,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<QueryEvent>,
+) -> engine::End {
+    match backend {
+        Backend::DataApi(client) => {
+            engine::Session {
+                client,
+                opts: ropts,
+                timing,
+            }
+            .run(statements, database, opts, cancel, tx)
+            .await
+        }
+        Backend::Direct(d) => d.run(statements, database, opts, timing, cancel, tx).await,
     }
 }
 

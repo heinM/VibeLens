@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isSummary } from "../../history/historyModel";
 import {
   EMPTY_PENDING,
   addInsert,
@@ -136,6 +137,10 @@ describe("pending changes", () => {
     expect(describeTableEdit({ updates: 1, inserts: 0, deletes: 2 }, "shop", "orders")).toBe("-- Table edit: 1 update, 2 deletes in shop.orders");
     expect(describeTableEdit({ updates: 0, inserts: 0, deletes: 0 }, "s", "t")).toBe("-- Table edit: no changes in s.t");
     expect(describeTableEdit({ updates: 1, inserts: 0, deletes: 0 }, "s", "t\nDROP TABLE x;")).not.toContain("\n");
+    // Every kind of line break a server-supplied name can carry stays out, and history never runs it.
+    const odd = describeTableEdit({ updates: 1, inserts: 0, deletes: 0 }, "s\r", "t\u2028DROP\u2029TABLE\u0085x\u0000;");
+    expect(odd).toBe("-- Table edit: 1 update in s .t DROP TABLE x ;");
+    expect(isSummary(odd)).toBe(true);
     const script = buildApplyScript(target, setCell(EMPTY_PENDING, "k1", { id: "1" }, "status", "4111-1111-1111-1111", "open"));
     expect(describeTableEdit(script.counts, "public", "orders")).not.toContain("4111");
   });

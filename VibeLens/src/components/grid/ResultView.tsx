@@ -16,6 +16,8 @@ import { CellViewerDialog } from "./CellViewerDialog";
 import { formatCount, formatElapsed, formatTextTable, rowsToObjects } from "./cellFormat";
 import { useCopyExport } from "./copyExport";
 import { StatsChip } from "./StatsChip";
+import { useProfile } from "../../hooks/useProfiles";
+import { isMasking, MaskingChip } from "../connections/piiMasking";
 
 type View = "plan" | "grid" | "text" | "json";
 
@@ -78,6 +80,7 @@ export const ResultView = memo(function ResultView({
 
   const columns = meta.columns;
   const rowCount = meta.rowCount;
+  const masked = isMasking(useProfile(context?.profileId));
   const isRunning = meta.status === "running";
 
   const notify = useCallback((msg: string) => {
@@ -163,6 +166,11 @@ export const ResultView = memo(function ResultView({
           </span>
           {meta.elapsedMs !== null && <span className="shrink-0 tabular-nums text-muted">{formatElapsed(meta.elapsedMs)}</span>}
           <StatsChip stats={meta.stats} />
+          {masked && (
+            <span className="shrink-0">
+              <MaskingChip short />
+            </span>
+          )}
           {meta.truncated && (
             <span className="shrink-0 whitespace-nowrap">
               <Chip tone="warn" icon={<AlertTriangle className="size-3" />} title="The result was cut at the row limit; the remaining rows were discarded by the server-side cap.">

@@ -5,12 +5,13 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, ChevronDown, ChevronRight, Copy, Link2 } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { copyToClipboard } from "../ui/clipboard";
+import { isMaskedCell, MASKED_PLACEHOLDER, maskedDisplay } from "../grid/cellFormat";
 
 const ROW_H = 22;
 const INDENT = 14;
 const MAX_CHILDREN = 5000; // per container; protects the DOM-less flatten from megabyte arrays
 
-type Kind = "object" | "array" | "string" | "number" | "boolean" | "null" | "bytes" | "more";
+type Kind = "object" | "array" | "string" | "number" | "boolean" | "null" | "bytes" | "masked" | "more";
 type PathSeg = string | number;
 
 interface FlatRow {
@@ -39,6 +40,8 @@ function kindOf(v: unknown): Kind {
     default: {
       const o = v as Record<string, unknown>;
       if (typeof o.$bytes === "string" && typeof o.len === "number" && Object.keys(o).length === 2) return "bytes";
+      // Masked personal data (Rust put a marker in place of the value): a leaf, not an object.
+      if (isMaskedCell(o)) return "masked";
       return "object";
     }
   }
@@ -90,6 +93,7 @@ const valueClass: Record<Kind, string> = {
   boolean: "text-violet-700 dark:text-violet-300",
   null: "italic text-muted",
   bytes: "text-muted",
+  masked: "rounded border border-border bg-panel-2/60 px-1 text-[11px] italic text-muted",
   more: "italic text-muted",
 };
 
@@ -104,6 +108,8 @@ function scalarText(row: FlatRow): string {
       return "null";
     case "bytes":
       return `‹bytes ${(row.value as { len: number }).len}›`;
+    case "masked":
+      return isMaskedCell(row.value) ? maskedDisplay(row.value) : MASKED_PLACEHOLDER;
     case "more":
       return `… ${row.value as number} more not shown`;
     default:
@@ -111,10 +117,14 @@ function scalarText(row: FlatRow): string {
   }
 }
 
+/** A masked value copies as the fixed placeholder, never as its marker. */
+const maskedReplacer = (_key: string, v: unknown) => (isMaskedCell(v) ? MASKED_PLACEHOLDER : v);
+
 function valueToClipboard(value: unknown, kind: Kind): string {
   if (kind === "string") return value as string;
+  if (kind === "masked") return MASKED_PLACEHOLDER;
   try {
-    return JSON.stringify(value, null, 2) ?? String(value);
+    return JSON.stringify(value, maskedReplacer, 2) ?? String(value);
   } catch {
     return String(value);
   }

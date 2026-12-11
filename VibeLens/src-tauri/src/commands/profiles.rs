@@ -4,6 +4,8 @@ use vibelens_core::model::{
     ConnectionProfile, EngineKind, SshAuth, TestResult, TunnelConfig, vault_keys,
 };
 
+use vibelens_core::masking;
+
 use super::{CmdResult, err};
 use crate::state::AppState;
 
@@ -28,8 +30,26 @@ pub async fn save_profile(
     s3_secret_access_key: Option<String>,
     forget_host_key: Option<bool>,
     engine_secret: Option<String>,
+    confirmed: Option<bool>,
 ) -> CmdResult<ConnectionProfile> {
     let mut profile = profile;
+    // Turning personal-data masking off is enforced here, not in the form: it needs `confirmed`
+    // (the user typed the connection name), and the change is recorded before it is stored, so
+    // a change that cannot be recorded is not made.
+    let stored = state.profiles.get(profile.id.trim()).ok();
+    if let Some(action) =
+        masking::check_masking_change(stored.as_ref(), &profile, confirmed.unwrap_or(false))?
+    {
+        if profile.id.trim().is_empty() {
+            // The id the store would assign, so the record names the connection.
+            profile.id = uuid::Uuid::new_v4().to_string();
+        }
+        masking::audit::append(
+            &state.config_dir,
+            &masking::audit::AuditRecord::now(action, &profile),
+        )
+        .map_err(err)?;
+    }
     // A pin can be stored (`trust_host_key`, from the connect dialog) while the form is open, so
     // a form opened before that still says "not pinned". Only an explicit Forget may clear it.
     // Same host-and-port comparison as `profiles::trust_host_key`: a pin belongs to one endpoint.

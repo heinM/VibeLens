@@ -33,7 +33,10 @@ struct Dsn {
 }
 
 fn dsn() -> Option<Dsn> {
-    let raw = std::env::var("VG_TEST_PG").ok()?;
+    parse_dsn(&std::env::var("VG_TEST_PG").ok()?)
+}
+
+fn parse_dsn(raw: &str) -> Option<Dsn> {
     let mut d = Dsn {
         host: "127.0.0.1".into(),
         port: 5432,
@@ -2842,6 +2845,76 @@ async fn pgproxy_block_errors_are_policy_denials() {
     )
     .await;
     assert_eq!(failed(&evs).1.code, "database");
+}
+
+/// A real capitec/pg-proxy 1.6+ in JWT mode (`OIDC_AUTH`, TLS), from `VG_TEST_PGPROXY`: the
+/// keys of `VG_TEST_PG` with the token as `password`, plus `mode` (`blocking` or `shunt`, as the
+/// proxy's `PROXY_MODE`) and `role` (the role `OIDC_ROLE_MAP` assigns the token, if the proxy
+/// uses per-user roles).
+fn pgproxy_target() -> Option<(PgConnectParams, Dsn, Option<String>)> {
+    let raw = std::env::var("VG_TEST_PGPROXY").ok()?;
+    let d = parse_dsn(&raw)?;
+    let key = |k: &str| {
+        raw.split_whitespace()
+            .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+            .map(str::to_string)
+    };
+    let mode = match key("mode").as_deref() {
+        Some("shunt") => PgProxyMode::Shunt,
+        Some("non-blocking") => PgProxyMode::NonBlocking,
+        _ => PgProxyMode::Blocking,
+    };
+    let mut p = params(&d, TlsMode::Require);
+    p.options.max_pool_size = 1;
+    p.options.pgproxy = Some(PgProxyOptions {
+        mode,
+        health_url: None,
+    });
+    Some((p, d, key("role")))
+}
+
+/// pg-proxy 1.6 refuses `DO` blocks in JWT mode, and with per-user roles also `SET SESSION
+/// AUTHORIZATION`, which the session reset used to send. A refused reset discarded the pooled
+/// connection after every run (and, before 1.6, would have reset the per-user role to the
+/// proxy's service account). The reset must be accepted, keep the assigned role and still
+/// discard the session's settings.
+#[tokio::test]
+async fn pgproxy_jwt_session_reset_keeps_the_connection_and_the_role() {
+    let Some((p, d, role)) = pgproxy_target() else {
+        services::skip("pgproxy", "VG_TEST_PGPROXY is not set");
+        return;
+    };
+    let h = connect_with(&d, p).await;
+    let ident = "current_user::text || ':' || pg_backend_pid()";
+    let first = scalar(&h, ident).await;
+    let first = first.as_str().expect("text").to_string();
+    if let Some(role) = &role {
+        assert!(first.starts_with(&format!("{role}:")), "{first}");
+    }
+    h.execute_collect("SET work_mem = '1234kB'", ExecOptions::default())
+        .await
+        .expect("SET work_mem");
+    for _ in 0..3 {
+        // Let the background reset after the run finish and the connection go back.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            scalar(&h, ident).await,
+            json!(first),
+            "same session, same role"
+        );
+        assert_ne!(
+            scalar(&h, "current_setting('work_mem')").await,
+            json!("1234kB"),
+            "the reset ran"
+        );
+    }
+    // The proxy's own refusal of a user's DO block is a policy denial and leaves the session usable.
+    let evs = run(&h, "DO $$ BEGIN END $$", ExecOptions::default()).await;
+    let (_, err) = failed(&evs);
+    assert_eq!(err.code, "policy_denied", "{err:?}");
+    assert!(err.message.contains("DO blocks"), "{err:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(scalar(&h, ident).await, json!(first));
 }
 
 /// Review finding H2 in shunt mode: the after-statement check and the closing `SET` are queries

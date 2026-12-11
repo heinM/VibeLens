@@ -1,6 +1,7 @@
 name: Release
 
-# Builds installers for macOS (universal), Windows (x64) and Linux (x64) into a DRAFT GitHub release.
+# Builds installers for macOS (universal, and Apple Silicon only), Windows (x64) and Linux (x64)
+# into a DRAFT GitHub release.
 # Signing/notarisation happen only when the corresponding secrets exist (see docs/RELEASING.md §9),
 # so this works unsigned out of the box.
 #
@@ -33,6 +34,13 @@ jobs:
             os: macos-15
             args: --target universal-apple-darwin
             targets: aarch64-apple-darwin,x86_64-apple-darwin
+          # About half the size of the universal download, for Macs with an M-series chip.
+          # It compiles once where the universal build compiles twice, so it finishes first.
+          - name: macOS (Apple Silicon)
+            os: macos-15
+            args: --target aarch64-apple-darwin
+            targets: aarch64-apple-darwin
+            cache: -aarch64
           - name: Windows (x64)
             os: windows-2025
             args: ""
@@ -72,7 +80,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: VibeLens
-          key: release-${{ matrix.os }}
+          # `cache` is set only where two jobs share a runner image, to keep their caches apart.
+          key: release-${{ matrix.os }}${{ matrix.cache }}
 
       - run: npm ci
 

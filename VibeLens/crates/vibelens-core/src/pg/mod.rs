@@ -130,6 +130,7 @@ impl PgHandle {
             database: OnceLock::new(),
             server_version: OnceLock::new(),
             full_reset: AtomicBool::new(true),
+            reset_authorization: AtomicBool::new(true),
         });
         let pool = Pool::builder(PgManager::new(Arc::clone(&shared)))
             .max_size(max_size)

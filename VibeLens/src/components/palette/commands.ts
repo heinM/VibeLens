@@ -26,6 +26,8 @@ export interface CommandActions {
   refreshSchema: () => void;
   refreshFiles: () => void;
   openErd: (t: ErdTarget) => void;
+  /** Users, roles and privileges of a PostgreSQL, MySQL or Redshift connection. */
+  openAccess?: (p: ConnectionProfile) => void;
   clearHistory: () => void;
   /** Iceberg: an empty worksheet bound to this connection. */
   newIcebergQuery?: (p: ConnectionProfile) => void;
@@ -92,6 +94,14 @@ export function buildCommands(env: CommandEnv): PaletteItem[] {
   out.push(cmd("refresh-files", "Database", "Refresh workspace files", { icon: "refresh", run: a.refreshFiles, search: "reload worksheets" }));
   if (a.importWorkspaceFiles) {
     out.push(cmd("import-workspace-files", "Database", "Import files into workspace", { icon: "file", run: a.importWorkspaceFiles, search: "add copy bring worksheets sql file folder open" }));
+  }
+
+  if (a.openAccess) {
+    const open = a.openAccess;
+    for (const p of env.profiles) {
+      if (p.engine !== "postgres" && p.engine !== "mysql" && p.engine !== "redshift") continue;
+      out.push(cmd(`access:${p.id}`, "Database", `Roles & access: ${p.name || "(unnamed)"}`, { icon: "schema", env: p.environment, meta: ENGINE_PALETTE_META[p.engine], run: () => open(p), search: "users roles groups privileges grants permissions admin security members" }));
+    }
   }
 
   for (const p of env.profiles) {

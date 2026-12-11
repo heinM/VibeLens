@@ -559,6 +559,10 @@ pub(super) fn frame_result(body: &str) -> String {
 
 fn shorten_cell(v: &Value, depth: usize) -> Value {
     match v {
+        // Masked personal data: a word placeholder the model cannot mistake for a value.
+        v if crate::masking::is_masked_cell(v) => {
+            Value::String(crate::masking::masked_label(v).unwrap_or_else(|| "[masked]".into()))
+        }
         // A value that was too large to read in full: say so in words, with the start of it
         // when that is text. The marker's own shape would mean nothing to the model.
         v if crate::model::is_truncated_cell(v) => {
@@ -634,6 +638,17 @@ pub(super) fn render_query_result(res: &QueryResult, redact_values: bool) -> Str
         }
         let shown = rows.len();
         out.insert("rows".into(), Value::Array(rows));
+        if res
+            .rows
+            .iter()
+            .flatten()
+            .any(crate::masking::is_masked_cell)
+        {
+            out.insert(
+                "note".into(),
+                json!("Values shown as [masked …] are personal data masked by VibeLens: placeholders, not data. Do not try to reveal them."),
+            );
+        }
         out.insert("rowCount".into(), json!(res.row_count));
         if shown < res.rows.len() {
             out.insert("rowsOmittedForSize".into(), json!(res.rows.len() - shown));
@@ -824,6 +839,7 @@ pub(super) fn render_connections(profiles: &[ConnectionProfile]) -> String {
                 "engine": p.engine,
                 "environment": p.environment,
                 "ai_data_access": p.ai_data_access,
+                "personal_data_masked": p.pii_masking.is_masked(),
             })
         })
         .collect();
@@ -1494,6 +1510,35 @@ mod tests {
         assert_eq!(red["rowCount"], 500);
         assert!(red["note"].as_str().unwrap().contains("withheld"));
         assert_eq!(query_summary(&res, true), "500 rows, values withheld");
+    }
+
+    #[test]
+    fn masked_cells_reach_the_model_as_words() {
+        use crate::masking::{Kind, masked_cell};
+        let mut res = QueryResult {
+            columns: vec![ColumnMeta {
+                name: "email".into(),
+                type_name: "text".into(),
+                type_oid: 25,
+            }],
+            rows: vec![
+                vec![json!("ana@example.com")],
+                vec![json!({"note": "ana@example.com"})],
+            ],
+            row_count: 2,
+            ..Default::default()
+        };
+        crate::masking::mask_result(&mut res);
+        let s = render_query_result(&res, false);
+        assert!(!s.contains("ana@"), "{s}");
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["rows"][0][0], "[masked email …@example.com]");
+        assert_eq!(v["rows"][1][0], "[masked email]");
+        assert!(v["note"].as_str().unwrap().contains("placeholders"));
+        assert_eq!(
+            shorten_cell(&json!({"a": masked_cell(Kind::Phone, None)}), 0),
+            json!({"a": "[masked phone]"})
+        );
     }
 
     #[test]

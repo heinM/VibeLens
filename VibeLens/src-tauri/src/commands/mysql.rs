@@ -4,7 +4,6 @@
 
 use tauri::State;
 use tauri::ipc::Channel;
-use tokio::sync::mpsc;
 use vibelens_core::ErrorPayload;
 use vibelens_core::model::*;
 
@@ -111,14 +110,7 @@ pub async fn my_execute(
     let run = state.running_queries.start();
     let (query_id, cancel) = (run.id.clone(), run.cancel.clone());
 
-    let (tx, mut rx) = mpsc::channel::<QueryEvent>(16);
-    tauri::async_runtime::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            if on_event.send(ev).is_err() {
-                break;
-            }
-        }
-    });
+    let tx = super::stream::forward(&profile, &sql, on_event);
     let qid = query_id.clone();
     let tx_err = tx.clone();
     tauri::async_runtime::spawn(async move {

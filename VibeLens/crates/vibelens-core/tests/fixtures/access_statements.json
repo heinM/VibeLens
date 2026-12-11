@@ -1,0 +1,201 @@
+{
+  "postgres": {
+    "reads": [
+      "SELECT r.oid::text AS oid, r.rolname, r.rolsuper, r.rolinherit, r.rolcreaterole, r.rolcreatedb, r.rolcanlogin, r.rolreplication, r.rolbypassrls, r.rolconnlimit, r.rolvaliduntil::text AS valid_until FROM pg_catalog.pg_roles r ORDER BY r.rolname",
+      "SELECT r.rolname AS role, m.rolname AS member, am.admin_option FROM pg_catalog.pg_auth_members am JOIN pg_catalog.pg_roles r ON r.oid = am.roleid JOIN pg_catalog.pg_roles m ON m.oid = am.member ORDER BY 1, 2",
+      "SELECT current_user::text AS me, (SELECT rolsuper OR rolcreaterole FROM pg_catalog.pg_roles WHERE rolname = current_user) AS can_manage",
+      "SELECT 'database' AS scope, d.datname::text AS parent, '' AS name, a.privilege_type, a.is_grantable FROM pg_catalog.pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a WHERE a.grantee = 16384 UNION ALL SELECT 'schema', n.nspname::text, '', a.privilege_type, a.is_grantable FROM pg_catalog.pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a WHERE a.grantee = 16384 UNION ALL SELECT CASE c.relkind WHEN 'S' THEN 'sequence' WHEN 'v' THEN 'view' WHEN 'm' THEN 'view' ELSE 'table' END, n.nspname::text, c.relname::text, a.privilege_type, a.is_grantable FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace CROSS JOIN LATERAL aclexplode(c.relacl) a WHERE a.grantee = 16384 ORDER BY 1, 2, 3, 4 LIMIT 5000",
+      "SELECT (SELECT count(*) FROM pg_catalog.pg_class WHERE relowner = 16384) + (SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspowner = 16384) + (SELECT count(*) FROM pg_catalog.pg_database WHERE datdba = 16384) AS owned"
+    ],
+    "writes": [
+      {
+        "script": "CREATE ROLE \"o'dd; \"\"na--me\"\"\" WITH LOGIN SUPERUSER CREATEDB CREATEROLE REPLICATION BYPASSRLS CONNECTION LIMIT 3 VALID UNTIL '2027-12-31' PASSWORD 'p''w; DROP ROLE x; --\"';\nGRANT \"readers\" TO \"o'dd; \"\"na--me\"\"\";",
+        "statements": 2
+      },
+      {
+        "script": "CREATE ROLE \"o'dd; \"\"na--me\"\"\" WITH NOLOGIN SUPERUSER CREATEDB CREATEROLE REPLICATION BYPASSRLS CONNECTION LIMIT 3 VALID UNTIL '2027-12-31' PASSWORD 'p''w; DROP ROLE x; --\"';\nGRANT \"readers\" TO \"o'dd; \"\"na--me\"\"\";",
+        "statements": 2
+      },
+      {
+        "script": "ALTER ROLE \"o'dd; \"\"na--me\"\"\" WITH NOLOGIN SUPERUSER CREATEDB CREATEROLE INHERIT REPLICATION BYPASSRLS CONNECTION LIMIT 7 VALID UNTIL '2028-01-01';",
+        "statements": 1
+      },
+      {
+        "script": "ALTER ROLE \"o'dd; \"\"na--me\"\"\" WITH PASSWORD 'p''w; DROP ROLE x; --\"';",
+        "statements": 1
+      },
+      {
+        "script": "ALTER ROLE \"o'dd; \"\"na--me\"\"\" RENAME TO \"o'dd; \"\"na--me\"\"\";",
+        "statements": 1
+      },
+      {
+        "script": "GRANT \"readers\" TO \"o'dd; \"\"na--me\"\"\" WITH ADMIN OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "REVOKE \"readers\" FROM \"o'dd; \"\"na--me\"\"\";",
+        "statements": 1
+      },
+      {
+        "script": "GRANT CONNECT, CREATE, TEMPORARY ON DATABASE \"shop\" TO \"readers\" WITH GRANT OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "GRANT USAGE, CREATE ON SCHEMA \"sales\" TO \"readers\" WITH GRANT OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA \"sales\" TO \"readers\" WITH GRANT OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "GRANT SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE \"sales\".\"orders\" TO \"readers\" WITH GRANT OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "DROP ROLE \"o'dd; \"\"na--me\"\"\";",
+        "statements": 1
+      },
+      {
+        "script": "DROP ROLE \"readers\";",
+        "statements": 1
+      }
+    ]
+  },
+  "mysql": {
+    "reads": [
+      "SELECT User, Host, account_locked, password_expired, plugin, authentication_string = '' AS no_password, max_user_connections, Super_priv, Create_user_priv FROM mysql.user ORDER BY User, Host",
+      "SELECT User, Host FROM mysql.user ORDER BY User, Host",
+      "SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges",
+      "SELECT USER, HOST, COUNT(*) AS n FROM mysql.default_roles GROUP BY USER, HOST",
+      "SELECT CURRENT_USER() AS me",
+      "SHOW GRANTS FOR 'o''dd; \"na--me\"'@'10.%'"
+    ],
+    "writes": [
+      {
+        "script": "CREATE USER 'o''dd; \"na--me\"'@'%' IDENTIFIED BY 'p''w; DROP ROLE x; --\"' WITH MAX_USER_CONNECTIONS 3 ACCOUNT LOCK;\nGRANT 'readers'@'%' TO 'o''dd; \"na--me\"'@'%';\nALTER USER 'o''dd; \"na--me\"'@'%' DEFAULT ROLE ALL;",
+        "statements": 3
+      },
+      {
+        "script": "CREATE ROLE 'o''dd; \"na--me\"'@'%';\nGRANT 'readers'@'%' TO 'o''dd; \"na--me\"'@'%';",
+        "statements": 2
+      },
+      {
+        "script": "ALTER USER 'o''dd; \"na--me\"'@'10.%' ACCOUNT LOCK;\nALTER USER 'o''dd; \"na--me\"'@'10.%' DEFAULT ROLE ALL;\nALTER USER 'o''dd; \"na--me\"'@'10.%' WITH MAX_USER_CONNECTIONS 7;",
+        "statements": 3
+      },
+      {
+        "script": "ALTER USER 'o''dd; \"na--me\"'@'10.%' IDENTIFIED BY 'p''w; DROP ROLE x; --\"';",
+        "statements": 1
+      },
+      {
+        "script": "RENAME USER 'o''dd; \"na--me\"'@'10.%' TO 'o''dd; \"na--me\"'@'10.%';",
+        "statements": 1
+      },
+      {
+        "script": "GRANT 'readers'@'%' TO 'o''dd; \"na--me\"'@'10.%' WITH ADMIN OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "REVOKE 'readers'@'%' FROM 'o''dd; \"na--me\"'@'10.%';",
+        "statements": 1
+      },
+      {
+        "script": "GRANT ALL PRIVILEGES ON *.* TO 'readers'@'%' WITH GRANT OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "GRANT ALL PRIVILEGES ON `shop`.* TO 'readers'@'%' WITH GRANT OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "GRANT ALL PRIVILEGES ON `shop`.`orders` TO 'readers'@'%' WITH GRANT OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "DROP USER 'o''dd; \"na--me\"'@'10.%';",
+        "statements": 1
+      },
+      {
+        "script": "DROP ROLE 'readers'@'%';",
+        "statements": 1
+      }
+    ]
+  },
+  "redshift": {
+    "reads": [
+      "SELECT usename, usecreatedb, usesuper, valuntil FROM pg_user ORDER BY usename",
+      "SELECT groname FROM pg_group ORDER BY groname",
+      "SELECT g.groname, u.usename FROM pg_group g JOIN pg_user u ON u.usesysid = ANY(g.grolist) ORDER BY 1, 2",
+      "SELECT role_name FROM svv_roles ORDER BY role_name",
+      "SELECT user_name, role_name, admin_option FROM svv_user_grants",
+      "SELECT role_name, granted_role_name FROM svv_role_grants",
+      "SELECT current_user AS me, (SELECT usesuper FROM pg_user WHERE usename = current_user) AS can_manage",
+      "SELECT database_name AS parent, '' AS name, privilege_type, admin_option FROM svv_database_privileges WHERE identity_name = 'AzureAD:a@b.c' AND identity_type = 'user' ORDER BY 1, 3 LIMIT 2000",
+      "SELECT namespace_name AS parent, '' AS name, privilege_type, admin_option FROM svv_schema_privileges WHERE identity_name = 'AzureAD:a@b.c' AND identity_type = 'user' ORDER BY 1, 3 LIMIT 2000",
+      "SELECT namespace_name AS parent, relation_name AS name, privilege_type, admin_option FROM svv_relation_privileges WHERE identity_name = 'AzureAD:a@b.c' AND identity_type = 'user' ORDER BY 1, 2, 3 LIMIT 5000"
+    ],
+    "writes": [
+      {
+        "script": "CREATE USER \"o'dd; \"\"na--me\"\"\" PASSWORD 'p''w; DROP ROLE x; --\"' CREATEDB CREATEUSER CONNECTION LIMIT 3 VALID UNTIL '2027-12-31';\nGRANT ROLE \"reporting\" TO \"o'dd; \"\"na--me\"\"\";",
+        "statements": 2
+      },
+      {
+        "script": "CREATE ROLE \"o'dd; \"\"na--me\"\"\";\nGRANT ROLE \"reporting\" TO ROLE \"o'dd; \"\"na--me\"\"\";",
+        "statements": 2
+      },
+      {
+        "script": "CREATE GROUP \"o'dd; \"\"na--me\"\"\";",
+        "statements": 1
+      },
+      {
+        "script": "ALTER USER \"AzureAD:a@b.c\" CREATEDB CREATEUSER CONNECTION LIMIT 7 VALID UNTIL '2028-01-01';",
+        "statements": 1
+      },
+      {
+        "script": "ALTER USER \"AzureAD:a@b.c\" PASSWORD 'p''w; DROP ROLE x; --\"';",
+        "statements": 1
+      },
+      {
+        "script": "ALTER USER \"AzureAD:a@b.c\" RENAME TO \"o'dd; \"\"na--me\"\"\";",
+        "statements": 1
+      },
+      {
+        "script": "GRANT ROLE \"reporting\" TO \"AzureAD:a@b.c\" WITH ADMIN OPTION;",
+        "statements": 1
+      },
+      {
+        "script": "REVOKE ROLE \"reporting\" FROM \"AzureAD:a@b.c\";",
+        "statements": 1
+      },
+      {
+        "script": "GRANT CREATE, TEMPORARY ON DATABASE \"shop\" TO ROLE \"reporting\";",
+        "statements": 1
+      },
+      {
+        "script": "GRANT USAGE, CREATE ON SCHEMA \"sales\" TO ROLE \"reporting\";",
+        "statements": 1
+      },
+      {
+        "script": "GRANT SELECT, INSERT, UPDATE, DELETE, DROP, REFERENCES, TRUNCATE ON ALL TABLES IN SCHEMA \"sales\" TO ROLE \"reporting\";",
+        "statements": 1
+      },
+      {
+        "script": "GRANT SELECT, INSERT, UPDATE, DELETE, DROP, REFERENCES, TRUNCATE ON TABLE \"sales\".\"orders\" TO ROLE \"reporting\";",
+        "statements": 1
+      },
+      {
+        "script": "DROP USER \"AzureAD:a@b.c\";",
+        "statements": 1
+      },
+      {
+        "script": "DROP ROLE \"reporting\";",
+        "statements": 1
+      },
+      {
+        "script": "DROP GROUP \"o'dd; \"\"na--me\"\"\";",
+        "statements": 1
+      }
+    ]
+  }
+}

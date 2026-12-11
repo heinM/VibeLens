@@ -45,6 +45,28 @@ pub enum AiDataAccess {
     Results,
 }
 
+/// Whether values that look like personal data are masked before they leave Rust (results grid,
+/// copies, exports, the AI agent). Applied in `masking`, from the stored profile on every call.
+///
+/// An enum, not a bool, so a profile saved before the field existed loads as [`PiiMasking::Mask`].
+/// An unknown value (written by a newer build) also reads as `Mask`: unknown fails closed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PiiMasking {
+    /// Turned off for this connection. `save_profile` accepts this change only with `confirmed`.
+    Off,
+    // Last, because serde reads any unknown value as the `other` variant.
+    #[default]
+    #[serde(other)]
+    Mask,
+}
+
+impl PiiMasking {
+    pub fn is_masked(self) -> bool {
+        self == PiiMasking::Mask
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum TlsMode {
@@ -316,6 +338,9 @@ pub struct ConnectionProfile {
     pub environment: Environment,
     #[serde(default)]
     pub ai_data_access: AiDataAccess,
+    /// Masks personal data in results on this connection unless turned off (see [`PiiMasking`]).
+    #[serde(default)]
+    pub pii_masking: PiiMasking,
     pub color: Option<String>,
     #[serde(default)]
     pub pg: PgOptions,

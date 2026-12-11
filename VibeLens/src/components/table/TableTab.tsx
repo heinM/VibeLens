@@ -20,7 +20,7 @@ import { copyToClipboard } from "../ui/clipboard";
 import { readStorage, writeStorage } from "../layout/storage";
 import { DataGrid, selectionRange, type GridSelection, type GridSortKey, type RowState } from "../grid/DataGrid";
 import { CellViewerDialog } from "../grid/CellViewerDialog";
-import { copyText, formatCount, countTruncated, withTruncatedNote } from "../grid/cellFormat";
+import { copyText, formatCount, countMasked, countTruncated, withMaskedNote, withTruncatedNote } from "../grid/cellFormat";
 import { useCopyExport } from "../grid/copyExport";
 import { toJson, toSqlInserts } from "../grid/exportFormats";
 import { showToast } from "../grid/toast";
@@ -45,7 +45,7 @@ import {
   type PendingState,
 } from "./pendingChanges";
 import { SqlGenError, buildWhere, cellToEditText, shortTypeName, uneditableReason, type FilterOp, type FilterRow, type SortKey, type TableTarget } from "./sqlGen";
-import { composeRows } from "./tableRows";
+import { composeRows, KEY_BLOCKED_REASON, keyBlockedBanner } from "./tableRows";
 
 function readPageSize(): number {
   const n = Number(readStorage("vg.table.pageSize"));
@@ -200,6 +200,8 @@ function TableBrowser({ tab, profileId, schema, name }: { tab: WorkspaceTab; pro
   const columnNames = useMemo(() => (columns ?? []).map((c) => c.name), [columns]);
   const gridColumns = useMemo<ColumnMeta[]>(() => (columns ?? []).map((c) => ({ name: c.name, typeName: shortTypeName(c.dataType), typeOid: 0 })), [columns]);
   const composed = useMemo(() => composeRows(columnNames, editable ? pkNames : [], data.rows, pending), [columnNames, editable, pkNames, data.rows, pending]);
+  // Loaded rows whose key is masked (or cut) cannot be identified, so they stay read-only.
+  const blockedKeyRows = useMemo(() => (editable ? composed.meta.filter((m) => m.kind === "row" && m.key === null).length : 0), [composed, editable]);
 
   const sortKeys = useMemo<GridSortKey[]>(
     () => sort.map((k) => ({ col: columnNames.indexOf(k.column), dir: k.dir })).filter((k) => k.col >= 0),
@@ -269,6 +271,10 @@ function TableBrowser({ tab, profileId, schema, name }: { tab: WorkspaceTab; pro
       if (!editable || !col || !m) return;
       if (m.kind === "row" && m.deleted) {
         showToast({ title: "This row is marked for deletion", detail: "Restore it before editing.", tone: "info", durationMs: 3500 });
+        return;
+      }
+      if (m.kind === "row" && m.key === null) {
+        showToast({ title: "Cannot edit this row", detail: KEY_BLOCKED_REASON, tone: "info", durationMs: 6000 });
         return;
       }
       const mode = editorModeFor(col, valueAt(r, c));
@@ -443,7 +449,7 @@ function TableBrowser({ tab, profileId, schema, name }: { tab: WorkspaceTab; pro
     if (!col || !m) return;
     const value = valueAt(r, c);
     const isNull = value === null;
-    const canEditHere = editable && !(m.kind === "row" && m.deleted) && !isGeneratedColumn(col);
+    const canEditHere = editable && !(m.kind === "row" && (m.deleted || m.key === null)) && !isGeneratedColumn(col);
     const items: MenuEntry[] = [];
     if (editable) {
       items.push(
@@ -456,15 +462,16 @@ function TableBrowser({ tab, profileId, schema, name }: { tab: WorkspaceTab; pro
     const text = cellToEditText(value);
     // A value that was too large to load in full has no text to filter on (only its start is here).
     const cut = uneditableReason(value) !== null;
-    const rowCut = countTruncated([composed.rows[r]]);
+    // What a copy carries in place of values that are not here: notes for cut ones, placeholders for masked ones.
+    const noted = (label: string, row: Cell[][]) => withMaskedNote(withTruncatedNote(label, countTruncated(row)), countMasked(row));
     items.push(
       { label: isNull ? "Filter: IS NULL" : "Filter by this value", disabled: cut, onSelect: () => quickFilter(col.name, isNull ? "IS NULL" : "=", text) },
       { label: isNull ? "Filter: IS NOT NULL" : "Exclude this value", disabled: cut, onSelect: () => quickFilter(col.name, isNull ? "IS NOT NULL" : "<>", text) },
       "separator",
-      { label: "Copy cell", onSelect: () => void copyToClipboard(copyText(value)).then((ok) => ok && notify(withTruncatedNote("Copied cell", cut ? 1 : 0))) },
+      { label: "Copy cell", onSelect: () => void copyToClipboard(copyText(value)).then((ok) => ok && notify(noted("Copied cell", [[value]]))) },
       {
         label: "Copy row as JSON",
-        onSelect: () => void copyToClipboard(toJson(gridColumns, [composed.rows[r]]).trim()).then((ok) => ok && notify(withTruncatedNote("Copied row as JSON", rowCut))),
+        onSelect: () => void copyToClipboard(toJson(gridColumns, [composed.rows[r]]).trim()).then((ok) => ok && notify(noted("Copied row as JSON", [composed.rows[r]]))),
       },
       {
         label: "Copy row as INSERT",
@@ -658,6 +665,9 @@ function TableBrowser({ tab, profileId, schema, name }: { tab: WorkspaceTab; pro
         />
       )}
       {desc && readOnlyReason && <ReadOnlyBanner>{readOnlyReason}</ReadOnlyBanner>}
+      {desc && editable && blockedKeyRows > 0 && (
+        <ReadOnlyBanner>{keyBlockedBanner(blockedKeyRows)}</ReadOnlyBanner>
+      )}
       {filterOpen && columns && (
         <FilterBar
           columns={colRefs}

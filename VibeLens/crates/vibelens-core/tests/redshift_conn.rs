@@ -152,6 +152,7 @@ fn profile(id: &str, options: RedshiftOptions) -> ConnectionProfile {
         }),
         environment: Environment::Dev,
         ai_data_access: AiDataAccess::Results,
+        pii_masking: Default::default(),
         color: None,
         pg: PgOptions::default(),
         valkey: ValkeyOptions::default(),

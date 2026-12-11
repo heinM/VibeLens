@@ -112,6 +112,7 @@ VibeLens makes that path native, and adds an agent that does real work (inspecti
 ### 🟪 Amazon Redshift
 - **Provisioned clusters and Serverless workgroups**, through the **Redshift Data API** over HTTPS, signed with your AWS identity: no database password on the machine and no network path to the cluster.
 - Sign in as your IAM identity (default), as a named database user (provisioned), or with a Secrets Manager secret.
+- Or connect **directly to the endpoint with Microsoft Entra sign-in** in the browser, using the same tenant, client id and scope as the Redshift JDBC driver's Azure browser plugin. No AWS permission is used; the machine needs a network path to the endpoint. The same sign-in works **through PGProxy** in front of Redshift, whether the proxy passes Redshift's sign-in through or checks the token itself.
 - Navigator: databases → schemas → tables and views → columns. Results show Redshift's statement id; the approval card shows cluster or workgroup, database, region and database user.
 - Read-only is checked before a statement is submitted. Each statement commits on its own (the Data API has no multi-statement transactions), so `BEGIN`/`COMMIT`/`ROLLBACK` are refused.
 
@@ -140,6 +141,7 @@ On first run you pick a mode. Change it any time in Settings or the command pale
 ### 🛠️ Editor and data tools
 - **Explain visualiser:** plan tree, cost hot spots, row misestimates and other insights. "Explain with AI" redacts literal values unless the connection allows results.
 - **Table tab** (Postgres): server-side filter and sort; edit cells, insert and delete rows; review the generated SQL; apply in one transaction with row-count checks.
+- **Roles & access** (Postgres, MySQL, Redshift; right-click a connection or use the command palette): users, roles and groups, who is a member of what, and the privileges each holds. Create, edit, rename and drop them, set passwords, manage memberships, and grant or revoke privileges. Every change is shown as SQL first and goes through the production write guard; passwords are masked in the review and never stored.
 - **ER diagram** of a schema (⌘⇧E) with SVG export. **Query history** with secrets redacted; prod connections aren't recorded.
 - **Export** CSV / TSV / JSON / SQL / Markdown, with spreadsheet formula injection defused. Files are written owner-only.
 - **Command palette:** ⌘P go to anything, ⌘⇧P commands. Schema-aware autocomplete and hover.
@@ -213,11 +215,17 @@ agent › Written. Review it in the new tab; it batches the backfill in 10k-row 
 
 <sub>What the agent may see is set per connection.</sub>
 
+**Personal data is masked by default.** On every connection, values that look like personal data are replaced in Rust before they reach the screen, copies and exports, or the AI assistant: e-mail addresses, `+`-prefixed phone numbers, payment cards (Luhn), IBANs (mod 97), South African ID numbers (birth date and Luhn), dashed US SSNs, IP addresses, JWTs, vendor-prefixed API keys, private keys and password hashes, wherever they appear (also inside text and JSON), plus every value in a column whose name says it holds personal data (`email`, `phone`, `first_name`, `id_number`, `date_of_birth`, `address`, `card_number`, `password`, …; `address_id` or `email_sent_at` are not). A masked cell shows as a muted chip such as *masked · email …@example.com*, copies and exports carry `‹masked›`, and the table editor will not edit, filter on or write a masked value (a row whose primary key is masked is read-only). Valkey values are masked by key and hash-field names and by value patterns. Error messages are scrubbed of the values they quote. The Roles & access tab's catalog reads keep role names, which are often e-mail addresses.
+
+To turn it off for one connection, switch off **Mask personal data** in its General settings and type the connection's name to confirm; Rust refuses the change without that confirmation and records it (time, connection, on or off; no data) in `audit.jsonl` in the config directory. Turning it back on needs no confirmation.
+
+This guards against accidental exposure; **it is not access control.** The database still filters, joins and sorts on the real values, so `WHERE email = '…'`, casts or string functions in your own SQL can reveal what a mask hides, and detection misses what it does not recognise (a person's name in a column called `notes`, phone numbers without `+`). Valkey key names are not masked.
+
 **Where secrets live:**
 
 | Secret | Stored |
 |---|---|
-| Passwords, SSH keys' passphrases, LLM API keys, Trino / Livy passwords and tokens | macOS Keychain / Windows Credential Manager. MySQL passwords and engine secrets are bound to the endpoint they were saved for: editing the profile file does not redirect them. |
+| Passwords, SSH keys' passphrases, LLM API keys, Trino / Livy passwords and tokens | On a Mac with Touch ID: an encrypted file (`secrets.sealed` in the config directory) whose key a Secure Enclave key protects; Touch ID unlocks it once per launch. Otherwise macOS Keychain / Windows Credential Manager. MySQL passwords and engine secrets are bound to the endpoint they were saved for: editing the profile file does not redirect them. |
 | Secrets Manager values, IAM DB tokens | Process memory only (zeroized on drop), never sent to the UI |
 | SSO access token | `~/.aws/sso/cache/*.json`, **plaintext, exactly like the AWS CLI** |
 | Connection profiles | `profiles.json` in the app config dir. No secrets: passwords, tokens and keys are not part of a profile, and a save is refused if a header or a catalog URI carries one. |
@@ -403,9 +411,9 @@ results are limited to 100 MB per statement.
 |---|---|---|
 | Profiles and provider config | `~/Library/Application Support/com.heinvandermerwe.vibelens/` | `%APPDATA%\com.heinvandermerwe.vibelens\` |
 | Worksheets (agent-writable) | `~/Documents/VibeLens/` | `Documents\VibeLens\` |
-| Secrets | Keychain, service `com.heinvandermerwe.vibelens` | Credential Manager, same name |
+| Secrets | With Touch ID: `secrets.sealed` in the config directory. Otherwise Keychain, service `com.heinvandermerwe.vibelens` | Credential Manager, same name |
 
-Override the workspace with `VIBELENS_WORKSPACE=/path`.
+Override the workspace with `VIBELENS_WORKSPACE=/path`. `VIBELENS_SECRETS=keychain` keeps secrets in the keychain on a Mac with Touch ID.
 
 ## Keyboard shortcuts
 | | |
@@ -455,6 +463,7 @@ README screenshots are rendered from the real UI with a demo stand-in for the ba
 - **No SSM Session Manager port forwarding yet**; it's the top V1.1 item.
 - Identity Center sign-in uses the **device-code** grant. Authorization code + PKCE (the AWS CLI's current default) is planned.
 - Results are capped at `maxRows` (100k by default) rather than using server-side cursors.
+- **Personal-data masking is pattern- and name-based** and works on result sets only: an alias (`SELECT email AS x`) keeps it masked only when the values themselves are recognisable, names and street addresses are caught by column name alone, and your own SQL can still filter on the real values. It has not yet been tested against live databases.
 - A single value over 1 MiB (Postgres, local Iceberg engine) is shown cut, with its real size. It cannot be edited, and copies and exports carry a note instead of it. To read more of it, select a part with SQL (`substr`, `->>`). There is no "load full value" yet.
 - **Linux** builds (`.deb`, `.AppImage`) run but have no keychain backend; secrets are kept in memory only, and the app shows a warning.
 - **Windows** builds compile in CI but haven't had a manual test pass yet. Treat the first Windows release as a beta.

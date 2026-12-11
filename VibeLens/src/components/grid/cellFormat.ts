@@ -1,7 +1,7 @@
 // Pure helpers for rendering / copying result cells.
-import type { Cell, ColumnMeta, TruncatedCell } from "../../ipc/types";
+import type { Cell, ColumnMeta, MaskedCell, TruncatedCell } from "../../ipc/types";
 
-export type CellKind = "null" | "bool" | "number" | "text" | "bytes" | "json" | "truncated";
+export type CellKind = "null" | "bool" | "number" | "text" | "bytes" | "json" | "truncated" | "masked";
 
 export interface BytesCell {
   $bytes: string;
@@ -46,6 +46,59 @@ export function findTruncated(v: unknown, depth = 0): TruncatedCell | null {
 
 export const containsTruncated = (v: unknown): boolean => findTruncated(v) !== null;
 
+// ---------------------------------------------------------------------------------------------
+// Masked personal data
+// ---------------------------------------------------------------------------------------------
+// On a connection that masks personal data, Rust replaces such values with a marker (`MaskedCell`)
+// before they reach the webview. The marker is shown as a chip; copies and exports carry a fixed
+// placeholder; the table editor never writes it, filters on it or uses it as a row's identity.
+
+export function isMaskedCell(c: unknown): c is MaskedCell {
+  if (typeof c !== "object" || c === null || Array.isArray(c)) return false;
+  const keys = Object.keys(c);
+  if (keys.length !== 1 || keys[0] !== "$masked") return false;
+  const m = (c as Record<string, unknown>).$masked as Record<string, unknown> | null;
+  return typeof m === "object" && m !== null && typeof m.kind === "string";
+}
+
+/** The first masked marker in `v`, looking inside arrays and objects (masking works leaf by leaf in JSON). */
+export function findMasked(v: unknown, depth = 0): MaskedCell | null {
+  if (typeof v !== "object" || v === null || depth > 32) return null;
+  if (isMaskedCell(v)) return v;
+  for (const x of Array.isArray(v) ? v : Object.values(v)) {
+    const found = findMasked(x, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+export const containsMasked = (v: unknown): boolean => findMasked(v) !== null;
+
+/** What a masked value becomes in copies and exports: fixed, so nothing about the value leaves. */
+export const MASKED_PLACEHOLDER = "‹masked›";
+
+/** The chip text for a masked value: "masked · email". */
+export function maskedLabel(c: MaskedCell): string {
+  return `masked · ${c.$masked.kind}`;
+}
+
+/** The chip text with its hint, for the grid and the cell viewer: "masked · email …@example.com". */
+export function maskedDisplay(c: MaskedCell): string {
+  const hint = typeof c.$masked.hint === "string" && c.$masked.hint ? ` ${c.$masked.hint}` : "";
+  return `‹${maskedLabel(c)}${hint}›`;
+}
+
+/** How many cells in `rows` (within `range`, when given) are or contain masked values. */
+export function countMasked(rows: readonly (readonly Cell[])[], range?: CellRange): number {
+  return countWhere(rows, containsMasked, range);
+}
+
+/** Adds to a "Copied …" / "Exported …" message that masked values went out as placeholders. */
+export function withMaskedNote(message: string, masked: number): string {
+  if (masked <= 0) return message;
+  return `${message}. ${masked === 1 ? "1 masked value is" : `${formatCount(masked)} masked values are`} a placeholder (${MASKED_PLACEHOLDER}), not data`;
+}
+
 /** "50.0 MB": binary units, one decimal. */
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} bytes`;
@@ -67,18 +120,24 @@ export function truncatedNote(c: TruncatedCell): string {
 
 /**
  * `v` with every cut value in it, at any depth (an Iceberg struct can hold one), replaced by its
- * `truncatedNote`. A value that holds none is returned as it is.
+ * `truncatedNote`, and every masked value by `MASKED_PLACEHOLDER`. A value that holds neither is
+ * returned as it is.
  */
-export function notingTruncated<T>(v: T, depth = 0): T | string {
-  if (typeof v !== "object" || v === null || depth > 32) return v;
-  if (isTruncatedCell(v)) return truncatedNote(v);
-  if (!containsTruncated(v)) return v;
-  if (Array.isArray(v)) return v.map((x) => notingTruncated(x, depth + 1)) as T;
-  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, notingTruncated(x, depth + 1)])) as T;
+export function notingTruncated<T>(v: T): T | string {
+  return notingMarkers(v, false);
 }
 
-/** How many cells in `rows` (within `range`, when given) are or contain a cut value. */
-export function countTruncated(rows: readonly (readonly Cell[])[], range?: CellRange): number {
+/** `notingTruncated`, optionally keeping masked markers (for the JSON view, which shows them as chips). */
+function notingMarkers<T>(v: T, keepMasked: boolean, depth = 0): T | string {
+  if (typeof v !== "object" || v === null || depth > 32) return v;
+  if (isTruncatedCell(v)) return truncatedNote(v);
+  if (isMaskedCell(v)) return keepMasked ? v : MASKED_PLACEHOLDER;
+  if (!containsTruncated(v) && (keepMasked || !containsMasked(v))) return v;
+  if (Array.isArray(v)) return v.map((x) => notingMarkers(x, keepMasked, depth + 1)) as T;
+  return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, notingMarkers(x, keepMasked, depth + 1)])) as T;
+}
+
+function countWhere(rows: readonly (readonly Cell[])[], test: (v: unknown) => boolean, range?: CellRange): number {
   const r0 = range?.r0 ?? 0;
   const r1 = Math.min(range?.r1 ?? rows.length - 1, rows.length - 1);
   let n = 0;
@@ -88,10 +147,15 @@ export function countTruncated(rows: readonly (readonly Cell[])[], range?: CellR
     const c1 = Math.min(range?.c1 ?? row.length - 1, row.length - 1);
     for (let c = range?.c0 ?? 0; c <= c1; c++) {
       const v = row[c];
-      if (typeof v === "object" && v !== null && containsTruncated(v)) n++;
+      if (typeof v === "object" && v !== null && test(v)) n++;
     }
   }
   return n;
+}
+
+/** How many cells in `rows` (within `range`, when given) are or contain a cut value. */
+export function countTruncated(rows: readonly (readonly Cell[])[], range?: CellRange): number {
+  return countWhere(rows, containsTruncated, range);
 }
 
 /** Adds to a "Copied …" / "Exported …" message that some values are placeholders. */
@@ -117,6 +181,7 @@ export function cellKind(c: Cell): CellKind {
   if (typeof c === "string") return "text";
   if (isBytesCell(c)) return "bytes";
   if (isTruncatedCell(c)) return "truncated";
+  if (isMaskedCell(c)) return "masked";
   return "json";
 }
 
@@ -126,12 +191,15 @@ export const NUMERIC_STRING = /^[-+]?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/;
 export const isNumericString = (s: string): boolean => NUMERIC_STRING.test(s);
 
 const jsonCache = new WeakMap<object, string>();
+/** Masked values inside JSON read as their chip text, not as the marker object. */
+const previewReplacer = (_key: string, v: unknown) => (isMaskedCell(v) ? maskedDisplay(v) : v);
+
 /** Compact single-line JSON, cached per object (rows are immutable once streamed in). */
 export function jsonPreview(value: object, max = 240): string {
   let s = jsonCache.get(value);
   if (s === undefined) {
     try {
-      s = JSON.stringify(value) ?? "";
+      s = JSON.stringify(value, previewReplacer) ?? "";
     } catch {
       s = "[unserialisable]";
     }
@@ -161,6 +229,8 @@ export function displayText(c: Cell): string {
       const start = t.kind === "text" || t.kind === "json" ? t.preview.slice(0, 300) : "";
       return start ? `${label} ${start}…` : label;
     }
+    case "masked":
+      return maskedDisplay(c as MaskedCell);
     case "json":
       return jsonPreview(c as object);
   }
@@ -182,9 +252,11 @@ export function copyText(c: Cell): string {
       return `‹bytes ${(c as BytesCell).len}›`;
     case "truncated":
       return truncatedNote(c as TruncatedCell);
+    case "masked":
+      return MASKED_PLACEHOLDER;
     case "json":
       try {
-        // A cut value inside the JSON is a note too, not its start.
+        // A cut value inside the JSON is a note too, not its start; a masked one is the placeholder.
         return JSON.stringify(notingTruncated(c));
       } catch {
         return "";
@@ -258,7 +330,7 @@ export function rowsToObjects(columns: readonly ColumnMeta[], rows: readonly (re
     const o: Record<string, Cell> = {};
     for (let c = 0; c < keys.length; c++) {
       const v = rows[r][c] ?? null;
-      o[keys[c]] = notingTruncated(v);
+      o[keys[c]] = notingMarkers(v, true);
     }
     out.push(o);
   }

@@ -2,14 +2,22 @@ import { useId } from "react";
 import type { RedshiftAuth, RedshiftTarget } from "../../../ipc/types";
 import { cn } from "../../../lib/cn";
 import { Input } from "../../ui";
-import { FormField, Notice, SegmentedControl, invalidRing } from "../../ui/formKit";
+import { FormField, Notice, SegmentedControl, Switch, invalidRing } from "../../ui/formKit";
 import { AwsIdentityPicker } from "../AwsIdentityPicker";
 import { regionAfterArnEdit } from "../icebergForm";
-import { authAllowed, blankRedshiftAuth, blankTarget } from "../redshiftForm";
+import { authAllowed, blankRedshiftAuth, blankTarget, parseEndpoint, type EntraAuth } from "../redshiftForm";
 import { Group } from "./IcebergShared";
 import type { SectionProps } from "./types";
 
 const mono = (invalid: boolean) => cn("font-mono", invalid && invalidRing);
+/** Digits typed into a port field, as a number (0 while it is empty, which validation reports). */
+const portValue = (text: string): number => Number(text.replace(/\D/g, "").slice(0, 5)) || 0;
+
+type Via = "dataApi" | "direct";
+const VIA_OPTIONS: { value: Via; label: string }[] = [
+  { value: "dataApi", label: "Data API (AWS IAM)" },
+  { value: "direct", label: "Direct (Microsoft Entra)" },
+];
 
 /**
  * Replaces Authentication, Network and TLS for Redshift: which cluster or workgroup, which database,
@@ -24,9 +32,105 @@ export function RedshiftSection({ profile, patchRedshift, err }: SectionProps) {
   const setTarget = (target: RedshiftTarget) => patchRedshift((x) => ({ ...x, target }));
   const setAuth = (auth: RedshiftAuth) => patchRedshift((x) => ({ ...x, auth }));
   const scoped = (f: string) => err(`rs.${f}`);
+  const via: Via = a.kind === "entraBrowser" ? "direct" : "dataApi";
+  const setVia = (v: Via) => {
+    if (v !== via) setAuth(v === "direct" ? blankRedshiftAuth("entraBrowser", a) : { kind: "iamIdentity" });
+  };
+  const viaPicker = (
+    <Group title="Connect through" description="The Data API needs redshift-data permissions on an AWS identity. A direct connection needs a network path to the endpoint and signs in with Microsoft Entra, like the Redshift JDBC driver's browser sign-in.">
+      <SegmentedControl<Via> ariaLabel="How to reach Redshift" value={via} onChange={setVia} options={VIA_OPTIONS} />
+    </Group>
+  );
+
+  if (a.kind === "entraBrowser") {
+    const setEntra = (next: Partial<EntraAuth>) => patchRedshift((x) => (x.auth.kind === "entraBrowser" ? { ...x, auth: { ...x.auth, ...next } } : x));
+    const px = a.pgproxy ?? null;
+    // A pasted JDBC URL or host:port/database fills the port and database too.
+    const setHost = (text: string) => {
+      const parsed = parseEndpoint(text);
+      if (!parsed) return setEntra({ host: text });
+      patchRedshift((x) => (x.auth.kind === "entraBrowser" ? { ...x, database: parsed.database ?? x.database, auth: { ...x.auth, host: parsed.host, port: parsed.port ?? x.auth.port } } : x));
+    };
+    return (
+      <div className="space-y-5">
+        {viaPicker}
+        <Group title="Warehouse" description="The endpoint of the cluster or workgroup, and the database statements run in.">
+          <FormField label="Endpoint host" htmlFor={`${uid}-host`} error={err("rs.host")} hint="The endpoint from the Redshift console. Pasting a JDBC URL fills the port and database too.">
+            <Input id={`${uid}-host`} data-autofocus value={a.host} spellCheck={false} autoComplete="off" placeholder="analytics.abc123xyz.eu-west-1.redshift.amazonaws.com" className={mono(!!err("rs.host"))} onChange={(e) => setHost(e.target.value)} />
+          </FormField>
+          <div className="grid gap-3 sm:grid-cols-[minmax(0,8rem)_minmax(0,12rem)]">
+            <FormField label="Port" htmlFor={`${uid}-port`} error={err("rs.port")}>
+              <Input id={`${uid}-port`} value={a.port ? String(a.port) : ""} inputMode="numeric" spellCheck={false} autoComplete="off" placeholder="5439" className={mono(!!err("rs.port"))} onChange={(e) => setEntra({ port: portValue(e.target.value) })} />
+            </FormField>
+            <FormField label="Database" htmlFor={`${uid}-db`} error={err("rs.database")}>
+              <Input id={`${uid}-db`} value={o.database} spellCheck={false} autoComplete="off" placeholder="dev" className={mono(!!err("rs.database"))} onChange={(e) => patchRedshift((x) => ({ ...x, database: e.target.value }))} />
+            </FormField>
+          </div>
+        </Group>
+
+        <Group title="Microsoft Entra sign-in" description="The Entra application your organisation registered for Redshift. These are the same values as the JDBC driver's idp_tenant, client_id, scope and listen_port.">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <FormField label="Tenant ID" htmlFor={`${uid}-tenant`} error={err("rs.tenantId")} hint="idp_tenant">
+              <Input id={`${uid}-tenant`} value={a.tenantId} spellCheck={false} autoComplete="off" placeholder="00000000-0000-0000-0000-000000000000" className={mono(!!err("rs.tenantId"))} onChange={(e) => setEntra({ tenantId: e.target.value })} />
+            </FormField>
+            <FormField label="Client ID" htmlFor={`${uid}-client`} error={err("rs.clientId")} hint="client_id">
+              <Input id={`${uid}-client`} value={a.clientId} spellCheck={false} autoComplete="off" placeholder="00000000-0000-0000-0000-000000000000" className={mono(!!err("rs.clientId"))} onChange={(e) => setEntra({ clientId: e.target.value })} />
+            </FormField>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-[1fr_minmax(0,8rem)]">
+            <FormField label="Scope" htmlFor={`${uid}-scope`} error={err("rs.scope")} hint="scope">
+              <Input id={`${uid}-scope`} value={a.scope} spellCheck={false} autoComplete="off" placeholder="api://<client id>/jdbc_login" className={mono(!!err("rs.scope"))} onChange={(e) => setEntra({ scope: e.target.value })} />
+            </FormField>
+            <FormField label="Redirect port" htmlFor={`${uid}-listen`} error={err("rs.listenPort")} hint="listen_port">
+              <Input id={`${uid}-listen`} value={a.listenPort ? String(a.listenPort) : ""} inputMode="numeric" spellCheck={false} autoComplete="off" placeholder="7890" className={mono(!!err("rs.listenPort"))} onChange={(e) => setEntra({ listenPort: portValue(e.target.value) })} />
+            </FormField>
+          </div>
+        </Group>
+
+        <div className="space-y-3 rounded-md border border-border p-3">
+          <Switch
+            checked={!!px}
+            onChange={(on) => setEntra({ pgproxy: on ? { tokenLogin: false, healthUrl: null, caCertPath: null } : null })}
+            label="Connects through PGProxy"
+            description="The endpoint above is a capitec/pg-proxy in front of Redshift (query analysis, blocking, data masking), not the cluster itself."
+          />
+          {px && (
+            <div className="space-y-3 pl-1">
+              <Switch
+                checked={px.tokenLogin}
+                onChange={(tokenLogin) => setEntra({ pgproxy: { ...px, tokenLogin } })}
+                label="The proxy checks the token"
+                description="On when the proxy has OIDC_AUTH enabled: it validates your Entra token and connects to Redshift with its own service account. Off when it passes Redshift's own sign-in through, so you are yourself inside Redshift."
+              />
+              <FormField label="Health URL" htmlFor={`${uid}-hu`} optional error={err("rs.pgproxy.healthUrl")} hint="The proxy's HEALTH_CHECK_ADDR (port 8080 by default). Test connection then checks GET /ready first.">
+                <Input id={`${uid}-hu`} value={px.healthUrl ?? ""} spellCheck={false} autoComplete="off" placeholder="http://pgproxy.internal:8080" className={mono(!!err("rs.pgproxy.healthUrl"))} onChange={(e) => setEntra({ pgproxy: { ...px, healthUrl: e.target.value } })} />
+              </FormField>
+              <FormField label="CA certificate file" htmlFor={`${uid}-ca`} optional hint="PEM file of the CA that signed the proxy's certificate, when it is not in this computer's trust store. TLS is always verified.">
+                <Input id={`${uid}-ca`} value={px.caCertPath ?? ""} spellCheck={false} autoComplete="off" placeholder="/path/to/internal-ca.pem" className="font-mono" onChange={(e) => setEntra({ pgproxy: { ...px, caCertPath: e.target.value } })} />
+              </FormField>
+              <p className="text-[12px] leading-snug text-muted">
+                {px.tokenLogin ? "Use the scope whose audience the proxy expects (its OIDC_AUDIENCE). " : ""}
+                Queries the proxy blocks come back as errors with its reason. In shunt mode it refuses writes; VibeLens never sends BEGIN, COMMIT or ROLLBACK to Redshift, so transaction blocking does not affect it.
+              </p>
+            </div>
+          )}
+        </div>
+
+        <Notice tone="info">
+          <span className="block font-medium text-fg">Direct connection, signed in with Microsoft Entra</span>
+          <span className="mt-0.5 block">
+            Connecting opens the Microsoft sign-in in your browser; it comes back to <span className="font-mono">http://localhost:{a.listenPort || 7890}/redshift/</span>, so close any other tool that is signing in on that port. The access token
+            is kept in memory only and is sent to this endpoint alone, over verified TLS. This computer needs a network path to the endpoint (VPN or a publicly accessible cluster). Each statement commits on its own (BEGIN, COMMIT and
+            ROLLBACK are refused). No AWS permission is used.
+          </span>
+        </Notice>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-5">
+      {viaPicker}
       <Group title="Warehouse" description="The provisioned cluster or Serverless workgroup, and the database statements run in.">
         <SegmentedControl<RedshiftTarget["kind"]>
           ariaLabel="Redshift deployment"

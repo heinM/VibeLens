@@ -6,6 +6,7 @@ import { cn } from "../../lib/cn";
 import { ValkeyConsole } from "../valkey/ValkeyConsole";
 import { TableTab } from "../table/TableTab";
 import { ErdTab } from "../erd/ErdTab";
+import { AccessTab } from "../access/AccessTab";
 import { IcebergTableTab } from "../iceberg/IcebergTableTab";
 import { EmptyWorkspace } from "./EmptyWorkspace";
 import { SqlTabPane } from "./SqlTabPane";
@@ -51,6 +52,8 @@ export function EditorArea() {
                 <TableTab tab={t} active={isActive} />
               ) : t.kind === "icetable" ? (
                 <IcebergTableTab tab={t} active={isActive} />
+              ) : t.kind === "access" ? (
+                <AccessTab tab={t} active={isActive} />
               ) : (
                 <ErdTab tab={t} active={isActive} />
               )}

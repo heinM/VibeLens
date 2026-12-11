@@ -26,7 +26,7 @@ export function AboutSection() {
             <Row label="Version" value={info.data.version} />
             <Row label="Config directory" value={info.data.configDir} mono copy />
             <Row label="Workspace directory" value={info.data.workspaceDir} mono copy />
-            <Row label="Credential storage" value={info.data.vaultBackend === "keychain" ? "OS keychain" : "In memory (this session only)"} />
+            <Row label="Credential storage" value={info.data.vaultBackend === "keychain" ? "OS keychain" : info.data.vaultBackend === "touchId" ? "Encrypted file, unlocked with Touch ID" : "In memory (this session only)"} />
           </dl>
           {info.data.vaultBackend === "memory" && (
             <Notice tone="warn">

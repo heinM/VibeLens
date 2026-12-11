@@ -1,6 +1,6 @@
 [package]
 name = "vibelens"
-version = "0.2.0-2"
+version = "0.2.0-3"
 description = "VibeLens desktop shell (Tauri IPC adapter over vibelens-core)"
 authors = ["Hein van der Merwe"]
 edition = "2024"

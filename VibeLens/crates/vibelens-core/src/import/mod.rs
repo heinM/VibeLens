@@ -362,6 +362,7 @@ impl Draft {
             tunnel,
             environment,
             ai_data_access: AiDataAccess::default(),
+            pii_masking: Default::default(),
             color: normalise_color(self.color.as_deref()),
             pg: PgOptions::default(),
             valkey: ValkeyOptions::default(),
