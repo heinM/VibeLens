@@ -403,7 +403,7 @@ async fn cancelling_stops_the_athena_query() {
     };
     // Wait until the query is running, then cancel.
     for _ in 0..200 {
-        if server.to_target("AmazonAthena.GetQueryExecution") >= 2 {
+        if calls(&server, "GetQueryExecution").len() >= 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -627,7 +627,7 @@ async fn ddl_reads_no_results_and_costs_nothing() {
         panic!()
     };
     assert_eq!(command_tag.as_deref(), Some("CREATE TABLE"));
-    assert_eq!(server.to_target("AmazonAthena.GetQueryResults"), 0);
+    assert_eq!(calls(&server, "GetQueryResults").len(), 0);
 }
 
 #[tokio::test]

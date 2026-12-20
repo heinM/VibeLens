@@ -1,5 +1,5 @@
 //! Shared helpers for the `athena_*` integration tests: an in-process HTTP server that speaks
-//! enough of Athena's awsJson1.1 protocol for the real `aws-sdk-athena` client to run offline.
+//! enough of Athena's REST (restJson1) protocol, as spoken by `aws-sdk-athena` 1.134 and later, for the real `aws-sdk-athena` client to run offline.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -81,14 +81,6 @@ impl MockServer {
     }
     pub fn all(&self) -> Vec<Req> {
         self.requests.lock().unwrap().clone()
-    }
-    pub fn to_target(&self, target: &str) -> usize {
-        self.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.headers.get("x-amz-target").is_some_and(|t| t == target))
-            .count()
     }
 }
 
@@ -180,20 +172,83 @@ use tokio::sync::mpsc;
 use vibelens_core::athena::{AthenaConfig, AthenaEngine, AthenaTiming};
 use vibelens_core::model::QueryEvent;
 
-/// The Athena operation a request calls (`StartQueryExecution`, …).
+/// The Athena operation a request calls (`StartQueryExecution`, …), from its method and path:
+///
+/// | Operation             | Request                                   |
+/// |-----------------------|-------------------------------------------|
+/// | `StartQueryExecution` | `POST /query-executions`                  |
+/// | `GetQueryExecution`   | `GET /query-executions/{id}`              |
+/// | `GetQueryResults`     | `GET /query-executions/{id}/results`      |
+/// | `StopQueryExecution`  | `POST /query-executions/{id}/stop`        |
+///
+/// Anything else is `""`, which the handlers answer with an error.
 pub fn op(req: &Req) -> String {
-    req.headers
-        .get("x-amz-target")
-        .and_then(|t| t.strip_prefix("AmazonAthena."))
-        .unwrap_or("")
-        .to_string()
+    let path = req.path_only().trim_matches('/');
+    let segments: Vec<&str> = path.split('/').collect();
+    let name = match (req.method.as_str(), segments.as_slice()) {
+        ("POST", ["query-executions"]) => "StartQueryExecution",
+        ("GET", ["query-executions", _]) => "GetQueryExecution",
+        ("GET", ["query-executions", _, "results"]) => "GetQueryResults",
+        ("POST", ["query-executions", _, "stop"]) => "StopQueryExecution",
+        _ => "",
+    };
+    name.to_string()
 }
 
+/// Percent-decodes a path segment or query value.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = (bytes[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// The operation's input as one JSON object, whichever part of the request carried each member:
+/// the JSON body (if any), the `{QueryExecutionId}` path label, and the query string
+/// (`NextToken`, `MaxResults`, …). Query values that are integers become JSON numbers, so a test
+/// reads `call["MaxResults"] == 1000` the same way it would for a body member.
 pub fn body(req: &Req) -> Value {
-    serde_json::from_str(&req.body).unwrap_or(Value::Null)
+    let mut v = match serde_json::from_str(&req.body) {
+        Ok(Value::Object(m)) => Value::Object(m),
+        _ => json!({}),
+    };
+    let path = req.path_only().trim_matches('/');
+    let mut segments = path.split('/');
+    if segments.next() == Some("query-executions")
+        && let Some(id) = segments.next()
+    {
+        v["QueryExecutionId"] = json!(percent_decode(id));
+    }
+    if let Some((_, q)) = req.path.split_once('?') {
+        for kv in q.split('&').filter(|kv| !kv.is_empty()) {
+            let (k, raw) = kv.split_once('=').unwrap_or((kv, ""));
+            let value = percent_decode(raw);
+            v[percent_decode(k)] = match value.parse::<i64>() {
+                Ok(n) => json!(n),
+                Err(_) => json!(value),
+            };
+        }
+    }
+    v
 }
 
-/// Requests for one operation, bodies parsed.
+/// Requests for one operation, inputs parsed (see [`body`]).
 pub fn calls(server: &MockServer, operation: &str) -> Vec<Value> {
     server
         .all()
