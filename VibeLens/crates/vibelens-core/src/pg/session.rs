@@ -292,23 +292,35 @@ pub fn commit_guard_reason(sql: &str, tab: &PgTab) -> Option<String> {
 ///   exemption and runs where it would have;
 /// - any other tab run that is exempt is sent down the path of a run alongside: a pooled
 ///   session, reset before and after, never the tab's, never kept.
-pub fn masked_tab_run(sql: &str, tab: Option<PgTab>, holds: bool) -> (ResultMasker, Option<PgTab>) {
+///
+/// The text is also only sound if its unqualified names mean the catalogs. A role or database
+/// default `search_path` can say otherwise on any session, kept or not. So every exempt run,
+/// from a tab or not, is marked in `opts` to have its names resolved in `pg_catalog` only
+/// (`ExecOptions::names_in_catalog`, applied in the run's setup; the run fails if it cannot
+/// be). Exempt and marked go together: this function is the only place either is decided.
+pub fn masked_tab_run(
+    sql: &str,
+    tab: Option<PgTab>,
+    holds: bool,
+    opts: &mut ExecOptions,
+) -> (ResultMasker, Option<PgTab>) {
+    opts.names_in_catalog = false;
     let masker = ResultMasker::for_script(EngineKind::Postgres, sql);
     if !masker.is_exempt() {
         return (masker, tab);
     }
-    match tab {
-        None => (masker, None),
-        Some(t) if t.alongside => (masker, Some(t)),
-        Some(t) if !t.manual && !t.expect_open && !holds => (
-            masker,
-            Some(PgTab {
-                alongside: true,
-                ..t
-            }),
-        ),
-        Some(t) => (ResultMasker::default(), Some(t)),
-    }
+    let tab = match tab {
+        None => None,
+        Some(t) if t.alongside => Some(t),
+        Some(t) if !t.manual && !t.expect_open && !holds => Some(PgTab {
+            alongside: true,
+            ..t
+        }),
+        Some(t) => return (ResultMasker::default(), Some(t)),
+    };
+    // The exemption and the pin are one decision: set here and nowhere else.
+    opts.names_in_catalog = true;
+    (masker, tab)
 }
 
 fn failed(statement_index: Option<usize>, error: CoreError) -> End {

@@ -13,6 +13,11 @@ pub struct ExecOptions {
     pub page_size: usize,
     /// Per-statement `statement_timeout`.
     pub timeout_ms: Option<u64>,
+    /// PostgreSQL: resolve unqualified names in `pg_catalog` only for this run (see
+    /// `pg::masked_tab_run`, the one place that sets it: a run exempt from value masking).
+    /// Never read from the webview.
+    #[serde(skip)]
+    pub names_in_catalog: bool,
 }
 
 impl Default for ExecOptions {
@@ -22,6 +27,7 @@ impl Default for ExecOptions {
             max_rows: 100_000,
             page_size: 500,
             timeout_ms: None,
+            names_in_catalog: false,
         }
     }
 }

@@ -770,6 +770,30 @@ pub(super) async fn run_script(
             "the database session did not answer".into(),
         ))
     };
+    // A run that is exempt from value masking because its text only names catalogs (see
+    // `masked_tab_run`): the text is only as good as the names resolve. A role or database
+    // default `search_path` can put a schema of the user's before `pg_catalog`, and a table
+    // called `pg_roles` in it would be read in the catalog's place, unmasked. So for this run
+    // names resolve in `pg_catalog` first and nowhere else but `pg_temp`, which is listed so
+    // that it comes last instead of its implicit first place. It is part of the setup, in the
+    // same round trip: if it cannot be applied the run fails before the statement is sent.
+    // The session reset that follows every run undoes it (`RESET ALL`).
+    //
+    // Never on a tab's own session, where the user's earlier statements have run and the
+    // setting would outlive the run: such a run is not exempt in the first place.
+    if opts.names_in_catalog && (keep_tx || skip_setup) {
+        return fail(
+            None,
+            CoreError::Other(
+                "a run that reads catalogs unmasked cannot use a tab's own session".into(),
+            ),
+        );
+    }
+    let pin = |local: bool| match (opts.names_in_catalog, local) {
+        (false, _) => "",
+        (true, false) => "; SET search_path = pg_catalog, pg_temp",
+        (true, true) => "; SET LOCAL search_path = pg_catalog, pg_temp",
+    };
     // Read-only without a transaction: each statement's implicit transaction is read-only
     // because the session default says so (server-enforced), checked after every statement.
     let ro_session = opts.read_only && no_transactions;
@@ -782,7 +806,10 @@ pub(super) async fn run_script(
     let mut ro_tx_start: Option<String> = None;
     if ro_session {
         let t = timeout_ms.map_or_else(|| "DEFAULT".to_string(), |ms| ms.to_string());
-        let setup = format!("SET default_transaction_read_only = on; SET statement_timeout = {t}");
+        let setup = format!(
+            "SET default_transaction_read_only = on; SET statement_timeout = {t}{}",
+            pin(false)
+        );
         match tokio::time::timeout(LIVENESS_TIMEOUT, client.batch_execute(&setup)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return setup_failed(&e),
@@ -791,8 +818,9 @@ pub(super) async fn run_script(
     } else if opts.read_only {
         let t = timeout_ms.map_or_else(|| "DEFAULT".to_string(), |ms| ms.to_string());
         let setup = format!(
-            "BEGIN READ ONLY; SET LOCAL statement_timeout = {t}; \
-             SELECT pg_catalog.transaction_timestamp()::text"
+            "BEGIN READ ONLY; SET LOCAL statement_timeout = {t}{}; \
+             SELECT pg_catalog.transaction_timestamp()::text",
+            pin(true)
         );
         match tokio::time::timeout(LIVENESS_TIMEOUT, client.simple_query(&setup)).await {
             Err(_) => return silent(),
@@ -813,10 +841,11 @@ pub(super) async fn run_script(
     } else if !skip_setup {
         // `SET ... = DEFAULT` rather than `RESET ...`: same effect, but pg-proxy skips `SET`
         // statements while it would send a `RESET` to its LLM analysis on every run.
-        let setup = timeout_ms.map_or_else(
+        let mut setup = timeout_ms.map_or_else(
             || "SET statement_timeout = DEFAULT".to_string(),
             |ms| format!("SET statement_timeout = {ms}"),
         );
+        setup.push_str(pin(false));
         match tokio::time::timeout(LIVENESS_TIMEOUT, client.batch_execute(&setup)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => return setup_failed(&e),

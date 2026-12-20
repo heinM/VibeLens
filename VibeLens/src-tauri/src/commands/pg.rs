@@ -191,7 +191,7 @@ pub async fn pg_execute(
     on_event: Channel<QueryEvent>,
 ) -> CmdResult<String> {
     let profile = state.profiles.get(&profile_id).map_err(err)?;
-    let opts = options.unwrap_or_default();
+    let mut opts = options.unwrap_or_default();
     let tab = tab.map(PgTab::from);
     if let Some(reason) = pg_run_guard(
         profile.environment == Environment::Prod,
@@ -217,7 +217,7 @@ pub async fn pg_execute(
             .pg_tab_status(&profile_id, database.as_deref(), &t.key);
         st.busy || matches!(st.state, TxState::Open | TxState::Aborted)
     });
-    let (masker, tab) = super::stream::pg_tab_masker(&profile, &sql, tab, holds);
+    let (masker, tab) = super::stream::pg_tab_masker(&profile, &sql, tab, holds, &mut opts);
     let tx = super::stream::forward_masked(masker, on_event);
 
     // Connecting is part of the run: the query id goes back at once, so Cancel works while the

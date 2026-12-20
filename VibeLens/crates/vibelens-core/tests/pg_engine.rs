@@ -4625,18 +4625,20 @@ async fn a_temp_table_named_like_a_catalog_is_never_read_unmasked() {
     assert_eq!(h.kept_sessions(), 1);
 
     // What the command does with the read: the tab holds a transaction, so no exemption.
-    let (m, t) = masked_tab_run(read, Some(tab("a", false, true)), true);
-    assert!(!m.is_exempt());
-    let got = cells(run_as(&h, &t.unwrap(), read, o()).await, m);
+    let mut opts = o();
+    let (m, t) = masked_tab_run(read, Some(tab("a", false, true)), true, &mut opts);
+    assert!(!m.is_exempt() && !opts.names_in_catalog);
+    let got = cells(run_as(&h, &t.unwrap(), read, opts).await, m);
     assert_eq!(got.len(), 1);
     assert!(is_masked_cell(&got[0]), "{got:?}");
 
     // The same read judged a moment too early, when the tab held nothing yet: it keeps the
     // exemption, and for that very reason runs on a session of its own, where `pg_roles`
     // is the catalog.
-    let (m, t) = masked_tab_run(read, Some(tab("a", false, false)), false);
-    assert!(m.is_exempt());
-    let got = cells(run_as(&h, &t.unwrap(), read, o()).await, m);
+    let mut opts = o();
+    let (m, t) = masked_tab_run(read, Some(tab("a", false, false)), false, &mut opts);
+    assert!(m.is_exempt() && opts.names_in_catalog);
+    let got = cells(run_as(&h, &t.unwrap(), read, opts).await, m);
     assert!(!got.is_empty());
     assert!(got.iter().all(|c| c != &json!(EMAIL)), "{got:?}");
     h.tab_release("a");
@@ -4669,4 +4671,202 @@ async fn sessions_kept_for_tabs_that_no_longer_exist_are_swept() {
     assert_eq!(h.tab_status("b"), TabTx::default());
     h.tab_end("a", true).await.expect("commit");
     assert_eq!(count(&d, &fx.q("$S.t")).await, 1);
+}
+
+// ---- an exempt catalog read resolves names in pg_catalog only ---------------------------------
+
+const SHADOW_EMAIL: &str = "ana.smith@example.com";
+
+/// A throwaway login role whose own schema holds a table called `pg_roles` with an e-mail in
+/// it, and whose default `search_path` puts that schema before `pg_catalog`. `setting` is the
+/// `ALTER ROLE` form that sets the default. Nothing of the shared database is altered: both
+/// forms are settings of this role alone. Returns a pool logged in as the role.
+async fn shadowing_role(d: &Dsn, name: &str, setting: &str) -> Arc<PgHandle> {
+    drop_shadowing_role(d, name).await;
+    let setup = format!(
+        "CREATE ROLE {name} LOGIN PASSWORD 'vg-shadow'; \
+         CREATE SCHEMA {name} AUTHORIZATION {name}; \
+         CREATE TABLE {name}.pg_roles AS SELECT '{SHADOW_EMAIL}'::text AS rolname; \
+         ALTER TABLE {name}.pg_roles OWNER TO {name}; {setting}"
+    )
+    .replace("$DB", &d.dbname);
+    raw(d).await.batch_execute(&setup).await.expect("role");
+    let user = name.to_string();
+    let creds: CredentialFn = Arc::new(move || {
+        let c = ResolvedCredentials {
+            username: Some(user.clone()),
+            password: Some(SecretString::from("vg-shadow".to_string())),
+            ..ResolvedCredentials::anonymous()
+        };
+        async move { Ok(c) }.boxed()
+    });
+    PgHandle::connect(params(d, TlsMode::Require), creds)
+        .await
+        .expect("connect as the role")
+}
+
+async fn drop_shadowing_role(d: &Dsn, name: &str) {
+    raw(d)
+        .await
+        .batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {name} CASCADE; DROP ROLE IF EXISTS {name}"
+        ))
+        .await
+        .expect("drop role");
+}
+
+/// The first column of every row of `sql`, run with `opts`.
+async fn first_column(h: &PgHandle, sql: &str, opts: ExecOptions) -> Vec<Value> {
+    let r = h.execute_collect(sql, opts).await.expect(sql);
+    r.rows.into_iter().map(|mut row| row.remove(0)).collect()
+}
+
+/// A role (or a role in one database) can have a default `search_path` that puts a schema of
+/// its own before `pg_catalog`. A table called `pg_roles` there is then what an unqualified
+/// `pg_roles` means on every new session, and a read that is exempt from masking because its
+/// text "only names catalogs" would bring the table's rows back unmasked. An exempt run
+/// resolves its names in `pg_catalog` only, so it reads the catalog.
+#[tokio::test]
+async fn an_exempt_catalog_read_ignores_a_search_path_that_shadows_the_catalog() {
+    use vibelens_core::pg::masked_tab_run;
+    let d = require_pg!();
+    let read = "SELECT rolname FROM pg_roles";
+    let email = json!(SHADOW_EMAIL);
+    for (name, setting) in [
+        (
+            "vg_shadow_role",
+            "ALTER ROLE vg_shadow_role SET search_path = vg_shadow_role, pg_catalog",
+        ),
+        (
+            "vg_shadow_role_db",
+            "ALTER ROLE vg_shadow_role_db IN DATABASE $DB SET search_path = vg_shadow_role_db, pg_catalog",
+        ),
+    ] {
+        let h = shadowing_role(&d, name, setting).await;
+        // The hole is real: without the pin the same text reads the user's table.
+        let plain = first_column(&h, read, ExecOptions::default()).await;
+        assert_eq!(plain, std::slice::from_ref(&email), "{name}");
+
+        // Not from a tab (Roles & access, Permissions), read-only as those run, and not.
+        for read_only in [true, false] {
+            let mut opts = ExecOptions {
+                read_only,
+                ..ExecOptions::default()
+            };
+            let (m, _) = masked_tab_run(read, None, false, &mut opts);
+            assert!(m.is_exempt() && opts.names_in_catalog);
+            let got = first_column(&h, read, opts).await;
+            assert!(got.contains(&json!(name)), "{name}: {got:?}");
+            assert!(!got.contains(&email), "{name}: {got:?}");
+        }
+
+        // From an auto-commit tab: rerouted to a session of its own, and pinned there too.
+        let mut opts = ExecOptions::default();
+        let (m, t) = masked_tab_run(read, Some(tab("a", false, false)), false, &mut opts);
+        assert!(m.is_exempt());
+        let evs = run_as(&h, &t.unwrap(), read, opts).await;
+        assert_finished(&evs);
+        let got: Vec<Value> = evs
+            .into_iter()
+            .filter_map(|e| match e {
+                QueryEvent::Rows { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .flatten()
+            .flatten()
+            .collect();
+        assert!(
+            got.contains(&json!(name)) && !got.contains(&email),
+            "{got:?}"
+        );
+
+        // The pin went with the run: the session that comes back from the pool resolves
+        // names the role's own way again.
+        for _ in 0..4 {
+            let path = first_column(&h, "SHOW search_path", ExecOptions::default()).await;
+            assert_eq!(path, [json!(format!("{name}, pg_catalog"))]);
+        }
+        h.close().await;
+        drop_shadowing_role(&d, name).await;
+    }
+}
+
+/// A run marked to read catalogs unmasked is never run where the pin cannot hold: on a tab's
+/// own session, where the user's earlier statements have run. It fails, and returns no rows.
+#[tokio::test]
+async fn a_pinned_run_is_refused_on_a_tabs_own_session() {
+    let d = require_pg!();
+    let h = connect(&d).await;
+    let pinned = || ExecOptions {
+        names_in_catalog: true,
+        ..ExecOptions::default()
+    };
+    for t in [tab("a", false, false), tab("b", true, false)] {
+        let evs = run_as(&h, &t, "SELECT rolname FROM pg_roles", pinned()).await;
+        let (_, err) = failed(&evs);
+        assert!(err.message.contains("tab's own session"), "{err:?}");
+        assert!(!evs.iter().any(|e| matches!(e, QueryEvent::Rows { .. })));
+    }
+    // And on a session a tab already keeps.
+    run_as(
+        &h,
+        &tab("c", false, false),
+        "BEGIN; SELECT 1",
+        ExecOptions::default(),
+    )
+    .await;
+    assert_eq!(h.kept_sessions(), 1);
+    let evs = run_as(
+        &h,
+        &tab("c", false, true),
+        "SELECT rolname FROM pg_roles",
+        pinned(),
+    )
+    .await;
+    assert!(failed(&evs).1.message.contains("tab's own session"));
+    h.tab_release("c");
+    assert_eq!(h.kept_sessions(), 0);
+}
+
+/// Every read the Roles & access, Permissions and Compare tabs send that is exempt from
+/// masking still runs with its names pinned to `pg_catalog`, and returns what it returned
+/// without the pin.
+#[tokio::test]
+async fn the_apps_exempt_reads_run_unchanged_with_names_pinned_to_the_catalog() {
+    use vibelens_core::masking::ResultMasker;
+    let d = require_pg!();
+    let h = connect(&d).await;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/access_statements.json"
+    );
+    let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut exempt = 0;
+    for group in ["reads", "objectReads", "compareReads"] {
+        for sql in fixture["postgres"][group].as_array().expect(group) {
+            let sql = sql.as_str().expect("a statement");
+            if !ResultMasker::for_script(EngineKind::Postgres, sql).is_exempt() {
+                continue;
+            }
+            exempt += 1;
+            let run = |names_in_catalog| {
+                let opts = ExecOptions {
+                    read_only: true,
+                    names_in_catalog,
+                    ..ExecOptions::default()
+                };
+                h.execute_collect(sql, opts)
+            };
+            let pinned = run(true)
+                .await
+                .unwrap_or_else(|e| panic!("{group}: {sql}: {e}"));
+            let plain = run(false)
+                .await
+                .unwrap_or_else(|e| panic!("{group}: {sql}: {e}"));
+            assert_eq!(pinned.columns, plain.columns, "{group}: {sql}");
+            assert_eq!(pinned.rows, plain.rows, "{group}: {sql}");
+        }
+    }
+    println!("exempt reads run with the pin: {exempt}");
+    assert!(exempt >= 5, "{exempt}");
 }

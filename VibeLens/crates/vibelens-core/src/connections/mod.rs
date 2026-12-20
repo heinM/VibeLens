@@ -1931,6 +1931,7 @@ impl AppToolBackend {
             max_rows,
             page_size: max_rows.max(1),
             timeout_ms: Some(AGENT_SQL_TIMEOUT_MS),
+            names_in_catalog: false,
         };
         if profile.engine == EngineKind::Iceberg {
             // `database` has no meaning for Iceberg; tables are addressed as `namespace.table`.

@@ -1314,6 +1314,7 @@ mod fuzz {
                         max_rows: 2,
                         page_size: 1,
                         read_only: i % 3 == 0,
+                        ..ExecOptions::default()
                     };
                     let _ = h
                         .execute_collect("SELECT 'trigger'", opts, CancellationToken::new())
