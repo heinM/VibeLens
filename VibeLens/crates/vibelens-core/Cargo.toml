@@ -22,27 +22,27 @@ test-util = []
 
 [dependencies]
 async-trait = "0.1.92"
-aws-config = { version = "1.13.0", features = ["behavior-version-latest"] }
-aws-credential-types = "1.3.1"
-aws-sdk-athena = { version = "1.127.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-config = { version = "1.15.0", features = ["behavior-version-latest"] }
+aws-credential-types = "1.4.0"
+aws-sdk-athena = { version = "1.138.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 # Same version iceberg uses: its StorageFactory trait objects are typetag-serialized.
 typetag = { version = "0.2.23", optional = true }
-aws-sdk-rds = { version = "1.159.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-rds = { version = "1.171.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 # Amazon Redshift through the Data API (SigV4, no database password on the machine).
-aws-sdk-redshiftdata = { version = "1.126.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sdk-s3tables = { version = "1.76.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
-aws-sdk-secretsmanager = { version = "1.125.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sdk-sso = { version = "1.119.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sdk-ssooidc = { version = "1.121.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-sigv4 = "1.6.4"
+aws-sdk-redshiftdata = { version = "1.133.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-s3tables = { version = "1.86.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-secretsmanager = { version = "1.133.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-sso = { version = "1.126.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-ssooidc = { version = "1.128.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sigv4 = "1.7.1"
 aws-smithy-async = "1.3.1"
-aws-smithy-runtime-api = "1.19.2"
+aws-smithy-runtime-api = "1.23.0"
 # AES-256-GCM for the Touch ID secrets file (vault::sealed). The same build rustls already uses.
-aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 base64 = "0.23.1"
 # A request body that is wiped when reqwest drops it (redshift::entra; already in the lockfile).
 bytes = "1.12.2"
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 datafusion = { version = "54", optional = true }
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
 dirs = "7.0.0"
@@ -56,7 +56,7 @@ iceberg-catalog-s3tables = { version = "0.11.0", optional = true }
 iceberg-catalog-sql = { version = "0.11.0", optional = true }
 iceberg-datafusion = { version = "0.11.0", optional = true }
 iceberg-storage-opendal = { version = "0.11.0", optional = true }
-keyring-core = "1.0.1"
+keyring-core = "1.1.0"
 # MySQL / Aurora MySQL / RDS MySQL. rustls only (no OpenSSL, no native-tls), compression via
 # miniz_oxide. Patched copy in vendor/mysql_async (see its PATCH.md).
 mysql_async = { version = "0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
@@ -64,36 +64,36 @@ mysql_async = { version = "0.37.1", default-features = false, features = ["minim
 quick-xml = "0.42"
 # Personal-data detection (masking::detect). Already in the lockfile through other crates.
 regex = "1.13.2"
-redis = { version = "1.8.1", features = ["tokio-comp", "tokio-rustls-comp", "cluster-async", "connection-manager", "aio", "tls-rustls-insecure"] }
+redis = { version = "1.8.5", features = ["tokio-comp", "tokio-rustls-comp", "cluster-async", "connection-manager", "aio", "tls-rustls-insecure"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "charset"] }
 reqwest012 = { version = "0.12", package = "reqwest", default-features = false, features = ["json", "rustls-tls-native-roots"], optional = true }
-russh = "0.65.0"
-rustls = "0.23.46"
+russh = "0.66.2"
+rustls = "0.23.49"
 rustls-native-certs = "0.8.5"
 secrecy = "0.10.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha1 = "0.11.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 sqlparser = "0.64.0"
 sqlx = { version = "0.8", features = ["sqlite", "postgres", "any", "runtime-tokio"], optional = true }
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full"] }
-tokio-postgres = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-postgres = { version = "0.7.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
 tokio-postgres-rustls = "0.14.0"
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-tracing = "0.1.44"
+tracing = "0.1.45"
 url = "2.5.9"
-uuid = { version = "1.29.0", features = ["v4", "serde"] }
-zeroize = "1.9.1"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK when opening a file picked for import.
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 # Secure Enclave key and the Touch ID prompt (vault::enclave). All already in the lockfile.
 core-foundation = "0.10.1"
 objc2 = "0.6.5"
@@ -108,5 +108,5 @@ windows-native-keyring-store = "1.1.0"
 # `cargo test -p vibelens-core` runs them; release builds of the app never see the hooks.
 vibelens-core = { path = ".", features = ["test-util"] }
 tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = ["full", "test-util"] }
+tokio = { version = "1.54.2", features = ["full", "test-util"] }
 

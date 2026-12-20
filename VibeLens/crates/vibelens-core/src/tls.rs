@@ -23,6 +23,15 @@ pub(crate) fn ensure_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// A config builder on aws-lc-rs with rustls' default protocol versions (TLS 1.2 and 1.3). The
+/// provider is named here instead of read from the process default, which `ClientConfig::builder`
+/// did and rustls has deprecated.
+fn config_builder() -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>> {
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| CoreError::Invalid(format!("TLS provider: {e}")))
+}
+
 fn load_pem_into(store: &mut rustls::RootCertStore, path: &std::path::Path) -> Result<usize> {
     let data = std::fs::read(path)
         .map_err(|e| CoreError::Invalid(format!("cannot read CA file {}: {e}", path.display())))?;
@@ -44,14 +53,14 @@ pub fn client_config(cfg: &TlsConfig) -> Result<Option<Arc<ClientConfig>>> {
     match cfg.mode {
         TlsMode::Disable => Ok(None),
         TlsMode::Require => {
-            let c = ClientConfig::builder()
+            let c = config_builder()?
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(insecure::NoVerify::new()))
                 .with_no_client_auth();
             Ok(Some(Arc::new(c)))
         }
         TlsMode::VerifyFull => Ok(Some(Arc::new(
-            ClientConfig::builder()
+            config_builder()?
                 .with_root_certificates(verify_full_roots(cfg)?)
                 .with_no_client_auth(),
         ))),
