@@ -52,6 +52,7 @@ export function clockTime(at: number): string {
  */
 export const TABLE_EDIT_SUMMARY = "-- Table edit:";
 export const ACCESS_SUMMARY = "-- Roles & access:";
+export const COMPARE_SUMMARY = "-- Schema comparison:";
 
 /** Control characters and Unicode line breaks: any of them could end the comment line of a summary. */
 // eslint-disable-next-line no-control-regex
@@ -61,7 +62,7 @@ const LINE_BREAKING = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/g;
 export const summaryLine = (prefix: string, text: string): string => `${prefix} ${text.replace(LINE_BREAKING, " ")}`;
 
 /** Whether a history entry is a recorded summary rather than a statement that ran. */
-export const isSummary = (sql: string): boolean => sql.startsWith(TABLE_EDIT_SUMMARY) || sql.startsWith(ACCESS_SUMMARY);
+export const isSummary = (sql: string): boolean => sql.startsWith(TABLE_EDIT_SUMMARY) || sql.startsWith(ACCESS_SUMMARY) || sql.startsWith(COMPARE_SUMMARY);
 
 /** Whole statement on one line for previews and search. */
 export const collapseSql = (sql: string): string => sql.replace(/\s+/g, " ").trim();

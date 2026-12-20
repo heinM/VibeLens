@@ -8,6 +8,7 @@ import { TableTab } from "../table/TableTab";
 import { ErdTab } from "../erd/ErdTab";
 import { AccessTab } from "../access/AccessTab";
 import { PermissionsTab } from "../access/PermissionsTab";
+import { CompareTab } from "../compare/CompareTab";
 import { IcebergTableTab } from "../iceberg/IcebergTableTab";
 import { EmptyWorkspace } from "./EmptyWorkspace";
 import { SqlTabPane } from "./SqlTabPane";
@@ -57,6 +58,8 @@ export function EditorArea() {
                 <AccessTab tab={t} active={isActive} />
               ) : t.kind === "permissions" ? (
                 <PermissionsTab tab={t} active={isActive} />
+              ) : t.kind === "compare" ? (
+                <CompareTab tab={t} active={isActive} />
               ) : (
                 <ErdTab tab={t} active={isActive} />
               )}

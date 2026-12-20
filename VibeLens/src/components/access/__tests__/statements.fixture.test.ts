@@ -10,6 +10,8 @@ import { mysqlAccess } from "../mysqlAccess";
 import { pgAccess } from "../pgAccess";
 import { PUBLIC_OID, aclQuery, bulkStatements, containedQuery, diffGrantee, type PgObject } from "../pgObjectAccess";
 import { redshiftAccess } from "../redshiftAccess";
+import { READ_KEYS, allChanges, buildScript, compareSchemas, databasesQuery, schemaQuery, schemasQuery } from "../../compare/pgSchemaCompare";
+import { col, con, en, fn, idx, seq, snap, tbl, view, type Rows } from "../../compare/__tests__/fixtures";
 
 const FIXTURE = new URL("../../../../crates/vibelens-core/tests/fixtures/access_statements.json", import.meta.url).pathname;
 // The app has no Node typings (it is a browser bundle); the test runner is Node.
@@ -69,11 +71,69 @@ function objectStatements() {
   return { reads, writes };
 }
 
-// The Permissions tab's reads are kept apart from the Roles tab's (`objectReads`): Rust exempts
-// `reads` from personal-data value masking and deliberately does not exempt these.
+// The Compare schemas tab: every catalog read it sends, and every statement shape of a migration
+// (each difference on its own, then the whole script the way it runs, in one transaction).
+function compareStatements() {
+  const routine = (schema: string, name: string, args: string, ret: string, body: string, kind = "FUNCTION") => `CREATE OR REPLACE ${kind} ${schema}.${name}(${args})\n${kind === "FUNCTION" ? ` RETURNS ${ret}\n` : ""} LANGUAGE plpgsql\nAS $${kind.toLowerCase()}$ BEGIN PERFORM 1; PERFORM 'a;b'; END; -- ${body}\n$${kind.toLowerCase()}$`;
+  const src: Rows = {
+    tables: [tbl(ODD), tbl("orders"), tbl("parted", { part_key: "RANGE (d)" })],
+    columns: [
+      col(ODD, ODD, "bigint", { not_null: "true", ident: "a" }),
+      col(ODD, "gen", "integer", { default_expr: "(1 + 1)", gen: "s" }),
+      col(ODD, "state", "dev.mood", { default_expr: "'it''s; --'::dev.mood" }),
+      col("orders", "id", "integer", { not_null: "true", default_expr: "nextval('dev.s'::regclass)" }),
+      col("orders", "a", "bigint", { not_null: "true", ident: "a" }),
+      col("orders", "b", "bigint", { not_null: "true", ident: "d" }),
+      col("orders", "c", "bigint", { not_null: "true" }),
+      col("orders", "note", "character varying(50)", { not_null: "true" }),
+      col("orders", "wide", "text"),
+      col("orders", "added", "text", { default_expr: "'a;b'::text" }),
+      col("parted", "d", "date"),
+    ],
+    constraints: [con(ODD, "pk", "p", `PRIMARY KEY ("o'dd; ""na--me""")`), con("orders", "fk", "f", `FOREIGN KEY (id) REFERENCES dev."o'dd; ""na--me"""("o'dd; ""na--me""") ON DELETE CASCADE`), con("orders", "chk", "c", "CHECK ((note <> ';'::text))"), con("orders", "uq", "u", "UNIQUE (note)")],
+    indexes: [idx("orders", "i_new", "CREATE UNIQUE INDEX i_new ON dev.orders USING btree (lower((note)::text)) WHERE (id > 0)"), idx("orders", "i_diff", "CREATE INDEX i_diff ON dev.orders USING btree (id)")],
+    views: [view("v_new", " SELECT id FROM dev.orders", "id integer"), view("v_grown", " SELECT id, note FROM dev.orders", "id integer\nnote text"), view("v_moved", " SELECT note, id FROM dev.orders", "note text\nid integer"), view("mv", " SELECT count(*) AS n FROM dev.orders", "n bigint", "m")],
+    sequences: [seq("s", { owned_rel: "orders", owned_col: "id" }), seq("s_diff", { step_v: "-2", min_v: "-500", cycles: "true" })],
+    routines: [fn("f_new", `a integer, VARIADIC "b; --" text[]`, "integer", routine("dev", "f_new", `a integer, VARIADIC "b; --" text[]`, "integer", "new")), fn("f_diff", "", "integer", routine("dev", "f_diff", "", "integer", "two")), fn("f_ret", "", "bigint", routine("dev", "f_ret", "", "bigint", "x")), fn("p_new", "INOUT n integer", null, routine("dev", "p_new", "INOUT n integer", "", "p", "PROCEDURE"), "p")],
+    enums: [...en("mood", "sad", "ok", "it's; --"), ...en(ODD, ODD, "back\\slash")],
+  };
+  const tgt: Rows = {
+    tables: [tbl("orders"), tbl("old")],
+    columns: [
+      col("orders", "id", "integer", { not_null: "true" }),
+      col("orders", "a", "bigint", { not_null: "true", ident: "d" }),
+      col("orders", "b", "bigint", { not_null: "true" }),
+      col("orders", "c", "bigint", { not_null: "true", ident: "a" }),
+      col("orders", "note", "text", { default_expr: "'x'::text" }),
+      col("orders", "wide", "character varying(10)", { not_null: "true" }),
+      col("orders", "legacy", "text"),
+      col("old", "id", "integer"),
+    ],
+    constraints: [con("orders", "chk", "c", "CHECK ((note <> ''::text))"), con("orders", "old_fk", "f", "FOREIGN KEY (id) REFERENCES prod.old(id)"), con("orders", "old_uq", "u", "UNIQUE (legacy)")],
+    indexes: [idx("orders", "i_old", "CREATE INDEX i_old ON prod.orders USING btree (legacy)"), idx("orders", "i_diff", "CREATE INDEX i_diff ON prod.orders USING btree (note)")],
+    views: [view("v_old", " SELECT id FROM prod.orders", "id integer"), view("v_grown", " SELECT id FROM prod.orders", "id integer"), view("v_moved", " SELECT id, note FROM prod.orders", "id integer\nnote text"), view("mv", " SELECT 1 AS n", "n integer", "m"), view("mv_old", " SELECT 1 AS n", "n integer", "m")],
+    sequences: [seq("s_diff", { owned_rel: "orders", owned_col: "id" }), seq("s_old")],
+    routines: [fn("f_old", `INOUT "we ird" integer`, "integer", routine("prod", "f_old", `INOUT "we ird" integer`, "integer", "old")), fn("f_diff", "", "integer", routine("prod", "f_diff", "", "integer", "one")), fn("f_ret", "", "integer", routine("prod", "f_ret", "", "integer", "x")), fn("p_old", "", null, routine("prod", "p_old", "", "", "p", "PROCEDURE"), "p")],
+    enums: [...en("mood", "sad", "it's; --"), ...en("old_type", "x")],
+  };
+  const c = compareSchemas(snap("dev", src), snap(ODD, tgt));
+  const writes: { script: string; statements: number }[] = [];
+  for (const x of allChanges(c)) {
+    if (x.stmts.length === 0) throw new Error(`The fixture has a change without SQL: ${x.id}: ${x.notes.join(" ")}`);
+    writes.push({ script: scriptOf(x.stmts.map((s) => ({ sql: s.sql, display: s.sql })), false), statements: x.stmts.length });
+  }
+  const whole = buildScript(c, new Set(allChanges(c).map((x) => x.id)));
+  writes.push({ script: scriptOf(whole.map((s) => ({ sql: s.sql, display: s.sql })), true), statements: whole.length + 2 });
+  return { reads: [...READ_KEYS.map((k) => schemaQuery(k, ODD, 1).sql), databasesQuery().sql, schemasQuery().sql], writes };
+}
+
+// The reads of the Permissions tab and of the Compare schemas tab are kept apart from the Roles
+// tab's (`objectReads`, `compareReads`): Rust exempts `reads` from personal-data value masking and
+// deliberately does not exempt these.
 function withObjects(e: ReturnType<typeof statements>) {
-  const extra = objectStatements();
-  return { reads: e.reads, objectReads: extra.reads, writes: [...e.writes, ...extra.writes] };
+  const objects = objectStatements();
+  const compare = compareStatements();
+  return { reads: e.reads, objectReads: objects.reads, compareReads: compare.reads, writes: [...e.writes, ...objects.writes, ...compare.writes] };
 }
 
 const current = () => ({

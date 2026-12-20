@@ -284,6 +284,9 @@ mod tests {
         /// PostgreSQL only: the reads of the Permissions tab.
         #[serde(default, rename = "objectReads")]
         object_reads: Vec<String>,
+        /// PostgreSQL only: the reads of the Compare schemas tab.
+        #[serde(default, rename = "compareReads")]
+        compare_reads: Vec<String>,
     }
     #[derive(serde::Deserialize)]
     struct Fixture {
@@ -373,6 +376,52 @@ mod tests {
             "{sql}"
         );
         assert!(!sql.to_lowercase().contains(" join "), "{sql}");
+    }
+
+    /// The same fact for the Compare schemas tab (`pgSchemaCompare.ts`): its catalog reads of a
+    /// schema are NOT exempt, and must not be made so. They return definitions (defaults, check
+    /// constraints, view queries, function source) that can hold personal data as literals, so
+    /// they are masked value by value like any query, and the tab treats a masked cell as
+    /// "could not be read" (`compare_masking_test.rs` checks that with realistic rows).
+    #[test]
+    fn the_compare_tab_reads_are_not_exempt() {
+        let f: Fixture =
+            serde_json::from_str(include_str!("../../tests/fixtures/access_statements.json"))
+                .unwrap();
+        assert!(f.mysql.compare_reads.is_empty() && f.redshift.compare_reads.is_empty());
+        let (schema_reads, lists): (Vec<&String>, Vec<&String>) = f
+            .postgres
+            .compare_reads
+            .iter()
+            .partition(|sql| sql.contains(" LIMIT 4001 OFFSET "));
+        // Tables, columns, constraints, indexes, views, sequences, routines, enum types and the
+        // search_path: every one of them is checked value by value.
+        assert_eq!(schema_reads.len(), 9);
+        for sql in schema_reads {
+            assert!(!is_catalog_read(EngineKind::Postgres, sql), "{sql}");
+        }
+        // The two lists that fill the pickers.
+        assert_eq!(lists.len(), 2, "{lists:?}");
+        let exempt: Vec<&&String> = lists
+            .iter()
+            .filter(|sql| is_catalog_read(EngineKind::Postgres, sql))
+            .collect();
+        // Both are catalog reads by the rules as they already were: the names of the databases
+        // (`pg_database` and nothing else) and of the schemas (`pg_namespace` and nothing else),
+        // no joins. A third read becoming exempt, or one of these two reading more, means a read
+        // or the allow-list changed; decide that on purpose.
+        assert_eq!(exempt.len(), 2, "{exempt:?}");
+        for sql in exempt {
+            assert_eq!(sql.matches("pg_catalog.").count(), 1, "{sql}");
+            assert!(
+                sql.starts_with("SELECT d.datname AS db FROM pg_catalog.pg_database d WHERE ")
+                    || sql.starts_with(
+                        "SELECT n.nspname AS sch FROM pg_catalog.pg_namespace n WHERE "
+                    ),
+                "{sql}"
+            );
+            assert!(!sql.to_lowercase().contains(" join "), "{sql}");
+        }
     }
 
     #[test]

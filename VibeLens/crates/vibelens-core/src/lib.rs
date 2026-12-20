@@ -50,4 +50,6 @@ mod test_services;
 mod access_statements_test;
 
 #[cfg(test)]
+mod compare_masking_test;
+#[cfg(test)]
 mod permissions_masking_test;

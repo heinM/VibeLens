@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
 import { useQueries, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { AlertCircle, ShieldCheck, Copy, Database, Eye, FilePlus2, FileCode2, FileUp, Folder, KeyRound, Layers, ListOrdered, Link2, Loader2, Network, RefreshCw, SquareFunction, Table2, Columns3, Code2 } from "lucide-react";
+import { AlertCircle, ShieldCheck, Copy, Database, Eye, GitCompareArrows, FilePlus2, FileCode2, FileUp, Folder, KeyRound, Layers, ListOrdered, Link2, Loader2, Network, RefreshCw, SquareFunction, Table2, Columns3, Code2 } from "lucide-react";
 import { asError } from "../../ipc/commands";
 import type { ConnectionProfile, ObjectKind, SchemaObject } from "../../ipc/types";
 import { useUIStore } from "../../store/useUIStore";
@@ -17,6 +17,7 @@ import { cn } from "../../lib/cn";
 import { openErdTab, openTableTab } from "../table/openTableTab";
 import { openImportDialog } from "../import/ImportDialog";
 import { openPermissionsTab } from "../access/runAccess";
+import { openCompareTab } from "../compare/runCompare";
 import { generateInsert, generateSelect, generateUpdate } from "./sqlTemplates";
 import { TREE_ROW_H, TreeRow } from "./TreeRow";
 import {
@@ -245,6 +246,7 @@ export function PgTree({ profile, showSystem }: { profile: ConnectionProfile; sh
       items.push({ label: "Open ER diagram", icon: <Network className="size-3.5" />, onSelect: () => openErdTab(pid, db, schema) });
       items.push({ label: "Permissions…", icon: <ShieldCheck className="size-3.5" />, onSelect: () => openPermissionsTab(pid, db, { kind: "schema", schema: "", name: schema, args: null }) });
       items.push({ label: "Import CSV or Parquet…", icon: <FileUp className="size-3.5" />, onSelect: () => openImportDialog({ profileId: pid, database: db, schema, onDone: () => refresh(row) }) });
+      items.push({ label: "Compare with…", icon: <GitCompareArrows className="size-3.5" />, onSelect: () => openCompareTab(pid, db, schema) });
       items.push({ label: "Refresh", icon: <RefreshCw className="size-3.5" />, onSelect: () => refresh(row) });
       items.push("separator");
       items.push({ label: row.expanded ? "Collapse" : "Expand", onSelect: () => toggle(row) });

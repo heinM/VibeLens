@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { FileCode2, Network, Plus, ShieldCheck, SquareTerminal, Table2, X } from "lucide-react";
+import { FileCode2, GitCompareArrows, Network, Plus, ShieldCheck, SquareTerminal, Table2, X } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { useWorkspaceStore, type WorkspaceTab } from "../../store/useWorkspaceStore";
 import { useProfiles } from "../../hooks/useProfiles";
@@ -18,9 +18,9 @@ export function tabLabel(t: WorkspaceTab): string {
   return t.title;
 }
 
-const KIND_NOUN: Record<WorkspaceTab["kind"], string> = { sql: "Worksheet", valkey: "Valkey console", table: "Table", erd: "Diagram", icetable: "Iceberg table", access: "Roles & access", permissions: "Permissions" };
+const KIND_NOUN: Record<WorkspaceTab["kind"], string> = { sql: "Worksheet", valkey: "Valkey console", table: "Table", erd: "Diagram", icetable: "Iceberg table", access: "Roles & access", permissions: "Permissions", compare: "Schema comparison" };
 
-const tabIcon = (kind: WorkspaceTab["kind"]) => (kind === "sql" ? FileCode2 : kind === "table" || kind === "icetable" ? Table2 : kind === "erd" ? Network : kind === "access" || kind === "permissions" ? ShieldCheck : SquareTerminal);
+const tabIcon = (kind: WorkspaceTab["kind"]) => (kind === "sql" ? FileCode2 : kind === "table" || kind === "icetable" ? Table2 : kind === "erd" ? Network : kind === "access" || kind === "permissions" ? ShieldCheck : kind === "compare" ? GitCompareArrows : SquareTerminal);
 
 export function TabStrip() {
   const tabs = useWorkspaceStore((s) => s.tabs);

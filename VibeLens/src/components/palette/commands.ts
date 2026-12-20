@@ -30,6 +30,7 @@ export interface CommandActions {
   openErd: (t: ErdTarget) => void;
   /** Users, roles and privileges of a PostgreSQL, MySQL or Redshift connection. */
   openAccess?: (p: ConnectionProfile) => void;
+  openCompare?: () => void;
   clearHistory: () => void;
   /** Iceberg: an empty worksheet bound to this connection. */
   newIcebergQuery?: (p: ConnectionProfile) => void;
@@ -99,6 +100,10 @@ export function buildCommands(env: CommandEnv): PaletteItem[] {
   out.push(cmd("refresh-files", "Database", "Refresh workspace files", { icon: "refresh", run: a.refreshFiles, search: "reload worksheets" }));
   if (a.importWorkspaceFiles) {
     out.push(cmd("import-workspace-files", "Database", "Import files into workspace", { icon: "file", run: a.importWorkspaceFiles, search: "add copy bring worksheets sql file folder open" }));
+  }
+
+  if (a.openCompare && env.profiles.some((p) => p.engine === "postgres")) {
+    out.push(cmd("compare-schemas", "Database", "Compare schemas…", { icon: "schema", run: a.openCompare, search: "diff schema compare migration sync dev prod postgres postgresql difference alter" }));
   }
 
   if (a.openAccess) {
