@@ -63,6 +63,14 @@ export function statsFromEvent(ev: Extract<QueryEvent, { type: "stats" }>): Stat
   return { engine: ev.engine, bytesScanned: ev.bytesScanned, costUsdEstimate: ev.costUsdEstimate, engineQueryId: ev.engineQueryId };
 }
 
+/**
+ * True for a run event that says the connection itself changed under the run (it was lost, or lost
+ * and re-opened), so the connection status on screen may no longer be true and is read again.
+ */
+export function touchesConnection(ev: QueryEvent): boolean {
+  return ev.type === "notice" || (ev.type === "failed" && ev.error.code === "not_connected");
+}
+
 export const DDL_TAG = /^(CREATE|ALTER|DROP|COMMENT|TRUNCATE|REFRESH|RENAME)\b/i;
 
 /** After DDL: refresh the catalogs completion and the navigator read, for this connection only. */

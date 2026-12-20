@@ -5,6 +5,7 @@
 //!   cargo test -p vibelens-core --test pg_engine
 //! ```
 
+mod relay;
 mod services;
 
 use std::sync::Arc;
@@ -3036,5 +3037,276 @@ async fn shunt_mode_read_only_needs_no_transactions_and_cannot_be_escaped() {
             ExecOptions::default(),
         )
         .await,
+    );
+}
+
+// ---- resilience: dead sessions, dead networks, cancel latency ---------------------------------
+
+fn notices(evs: &[QueryEvent]) -> Vec<&str> {
+    evs.iter()
+        .filter_map(|e| match e {
+            QueryEvent::Notice { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A pool whose sessions go through `relay` instead of straight to the server.
+async fn connect_through(d: &Dsn, relay: &relay::Relay, pool: usize) -> Arc<PgHandle> {
+    let mut p = params(d, TlsMode::Require);
+    p.host = "127.0.0.1".into();
+    p.port = relay.port();
+    p.options.max_pool_size = pool;
+    p.options.connect_timeout_secs = 3;
+    connect_with(d, p).await
+}
+
+#[tokio::test]
+async fn a_session_killed_while_idle_is_replaced_and_the_user_is_told() {
+    let d = require_pg!();
+    let h = connect_single(&d).await;
+    let pid = scalar(&h, "pg_backend_pid()").await.as_i64().expect("pid");
+    raw(&d)
+        .await
+        .execute("SELECT pg_terminate_backend($1)", &[&(pid as i32)])
+        .await
+        .expect("terminate");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let evs = run(&h, "SELECT 7 AS n", ExecOptions::default()).await;
+    assert_finished(&evs);
+    assert_eq!(
+        notices(&evs),
+        vec!["The connection was lost and re-opened."]
+    );
+    // Said once, not on every run after it.
+    let evs = run(&h, "SELECT 8 AS n", ExecOptions::default()).await;
+    assert_finished(&evs);
+    assert!(notices(&evs).is_empty(), "{evs:?}");
+}
+
+#[tokio::test]
+async fn a_session_killed_mid_statement_fails_plainly_and_the_statement_is_never_sent_again() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE SEQUENCE $S.s").await;
+    let h = connect_single(&d).await;
+    let sql = fx.q("SELECT nextval('$S.s') AS killed_mid_statement, pg_sleep(20)");
+    let (tx, mut rx) = mpsc::channel(8);
+    let task = {
+        let h = h.clone();
+        tokio::spawn(async move {
+            h.execute_stream(
+                "q".into(),
+                &sql,
+                ExecOptions::default(),
+                CancellationToken::new(),
+                tx,
+            )
+            .await
+        })
+    };
+    assert!(matches!(rx.recv().await, Some(QueryEvent::Started { .. })));
+    let admin = raw(&d).await;
+    // Wait until the server is running it, then kill that backend.
+    let mut killed = false;
+    for _ in 0..50 {
+        let n = admin
+            .execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE query LIKE '%killed_mid_statement%' AND state = 'active' \
+                 AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .expect("terminate");
+        if n > 0 {
+            killed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(killed, "the statement never showed up as running");
+    let t0 = Instant::now();
+    let mut evs = vec![];
+    while let Some(e) = rx.recv().await {
+        evs.push(e);
+    }
+    task.await.expect("join").expect("execute_stream");
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    let (idx, err) = failed(&evs);
+    assert_eq!(idx, Some(0));
+    assert_eq!(err.code, "not_connected", "{err:?}");
+    assert!(err.message.contains("connection was lost"), "{err:?}");
+    assert!(err.message.contains("not sent again"), "{err:?}");
+    // It ran exactly once: the sequence moved one step (sequences do not roll back).
+    let last: i64 = admin
+        .query_one(&fx.q("SELECT last_value FROM $S.s"), &[])
+        .await
+        .expect("last_value")
+        .get(0);
+    assert_eq!(last, 1);
+    // The next run gets a fresh session and says what happened.
+    let evs = run(&h, "SELECT 1", ExecOptions::default()).await;
+    assert_finished(&evs);
+    assert_eq!(notices(&evs).len(), 1, "{evs:?}");
+}
+
+/// A statement can fail with a connection-class error of its own (dblink or postgres_fdw not
+/// reaching their server) on a perfectly healthy session. That is the statement's error, not a
+/// lost connection: the session is kept and nobody is told the connection was re-opened.
+#[tokio::test]
+async fn a_statements_own_connection_class_error_does_not_cost_the_session() {
+    let d = require_pg!();
+    let h = connect_single(&d).await;
+    let pid = scalar(&h, "pg_backend_pid()").await;
+    let evs = run(
+        &h,
+        "DO $$ BEGIN RAISE EXCEPTION 'could not connect to server \"other\"' USING ERRCODE = '08006'; END $$",
+        ExecOptions::default(),
+    )
+    .await;
+    let (_, err) = failed(&evs);
+    assert_eq!(err.code, "database", "{err:?}");
+    assert!(
+        err.message.contains("could not connect to server"),
+        "{err:?}"
+    );
+    let evs = run(&h, "SELECT 1", ExecOptions::default()).await;
+    assert_finished(&evs);
+    assert!(notices(&evs).is_empty(), "{evs:?}");
+    assert_eq!(scalar(&h, "pg_backend_pid()").await, pid, "same session");
+}
+
+/// The network drops a session without closing it (sleep, VPN change): the socket looks fine
+/// and never answers. The run's setup round trip finds that out within its bound, and the
+/// statement, which was not sent yet, runs once on a fresh session.
+#[tokio::test]
+async fn a_session_on_a_silently_dead_socket_is_replaced_within_seconds() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE SEQUENCE $S.s").await;
+    let relay = relay::Relay::start(format!("{}:{}", d.host, d.port)).await;
+    let h = connect_through(&d, &relay, 1).await;
+    assert_finished(&run(&h, "SELECT 1", ExecOptions::default()).await);
+    // Let the session settle back into the pool (its reset runs in the background).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    relay.freeze_existing();
+    let t0 = Instant::now();
+    let evs = run(&h, &fx.q("SELECT nextval('$S.s')"), ExecOptions::default()).await;
+    assert_finished(&evs);
+    assert!(t0.elapsed() < Duration::from_secs(9), "{:?}", t0.elapsed());
+    assert_eq!(notices(&evs).len(), 1, "{evs:?}");
+    let last: i64 = raw(&d)
+        .await
+        .query_one(&fx.q("SELECT last_value FROM $S.s"), &[])
+        .await
+        .expect("last_value")
+        .get(0);
+    assert_eq!(last, 1, "the statement ran exactly once");
+    // Read-only runs take the same path (their setup opens the transaction).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    relay.freeze_existing();
+    let ro = ExecOptions {
+        read_only: true,
+        ..ExecOptions::default()
+    };
+    let t0 = Instant::now();
+    assert_finished(&run(&h, "SELECT 2", ro).await);
+    assert!(t0.elapsed() < Duration::from_secs(9), "{:?}", t0.elapsed());
+}
+
+/// Cancel hands control back at once even when the cancel request cannot reach the server.
+#[tokio::test]
+async fn cancel_returns_at_once_on_a_dead_network_and_the_session_is_discarded() {
+    let d = require_pg!();
+    let relay = relay::Relay::start(format!("{}:{}", d.host, d.port)).await;
+    let h = connect_through(&d, &relay, 1).await;
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    let task = {
+        let (h, cancel) = (h.clone(), cancel.clone());
+        tokio::spawn(async move {
+            h.execute_stream(
+                "q".into(),
+                "SELECT /* dead network */ pg_sleep(30)",
+                ExecOptions::default(),
+                cancel,
+                tx,
+            )
+            .await
+        })
+    };
+    assert!(matches!(rx.recv().await, Some(QueryEvent::Started { .. })));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    relay.blackhole();
+    let t0 = Instant::now();
+    cancel.cancel();
+    let mut last = None;
+    while let Some(e) = rx.recv().await {
+        last = Some(e);
+    }
+    let waited = t0.elapsed();
+    task.await.expect("join").expect("execute_stream");
+    assert!(
+        waited < Duration::from_millis(500),
+        "cancel took {waited:?}"
+    );
+    match last {
+        Some(QueryEvent::Failed { error, .. }) => assert_eq!(error.code, "cancelled"),
+        other => panic!("expected Failed(cancelled), got {other:?}"),
+    }
+    // The session did not go back to the pool.
+    assert_eq!(h.open_sessions(), 0);
+}
+
+/// On a live network the same instant return, and the server does stop the statement.
+#[tokio::test]
+async fn cancel_returns_at_once_and_the_backend_is_cancelled_in_the_background() {
+    let d = require_pg!();
+    let h = connect_single(&d).await;
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    let task = {
+        let (h, cancel) = (h.clone(), cancel.clone());
+        tokio::spawn(async move {
+            h.execute_stream(
+                "q".into(),
+                "SELECT /* cancelled_in_background */ pg_sleep(30)",
+                ExecOptions::default(),
+                cancel,
+                tx,
+            )
+            .await
+        })
+    };
+    assert!(matches!(rx.recv().await, Some(QueryEvent::Started { .. })));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let t0 = Instant::now();
+    cancel.cancel();
+    while rx.recv().await.is_some() {}
+    assert!(
+        t0.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        t0.elapsed()
+    );
+    task.await.expect("join").expect("execute_stream");
+    let admin = raw(&d).await;
+    let mut running = i64::MAX;
+    for _ in 0..30 {
+        running = admin
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' \
+                 AND query LIKE '%cancelled_in_background%' AND pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .expect("activity")
+            .get(0);
+        if running == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        running, 0,
+        "the server kept running the cancelled statement"
     );
 }

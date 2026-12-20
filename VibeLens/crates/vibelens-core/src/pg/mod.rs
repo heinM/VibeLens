@@ -43,6 +43,7 @@ use connect::{Object, PgManager, Pool, Shared};
 use error::{map_pg_error, map_pool_error};
 
 pub use codec::numeric_to_string;
+pub(crate) use exec::REOPENED_NOTICE;
 pub use import::{
     DEFAULT_BATCH_ROWS, ImportColumn, ImportPlan, ImportSql, NewColumn, RowBatches, allowed_type,
     import_guard, import_sql,
@@ -136,6 +137,10 @@ impl PgHandle {
             server_version: OnceLock::new(),
             full_reset: AtomicBool::new(true),
             reset_authorization: AtomicBool::new(true),
+            suspect_before: std::sync::Mutex::new(None),
+            reopened: AtomicBool::new(false),
+            connected_once: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
         });
         let pool = Pool::builder(PgManager::new(Arc::clone(&shared)))
             .max_size(max_size)
@@ -223,6 +228,13 @@ impl PgHandle {
         self.pool.status().size
     }
 
+    /// A new session could not be opened although the pool had been working: the route to the
+    /// server (SSH tunnel, VPN) is gone. The connection manager replaces such a handle, which
+    /// re-opens the tunnel, instead of handing it out again.
+    pub fn is_broken(&self) -> bool {
+        self.shared.broken.load(Ordering::SeqCst)
+    }
+
     /// Closes the pool; idle connections are dropped, and later calls fail with `NotConnected`.
     pub async fn close(&self) {
         self.pool.close();
@@ -245,7 +257,23 @@ impl PgHandle {
     /// Checks a connection out of the pool (creating one, with fresh credentials, if needed).
     async fn client(&self) -> Result<(Object, ActivityGuard<'_>)> {
         let guard = self.activity();
-        let obj = self.pool.get().await.map_err(map_pool_error)?;
+        let obj = self.checkout().await?;
         Ok((obj, guard))
+    }
+
+    /// One session from the pool. A dead one is replaced on the way (see `PgManager::recycle`).
+    async fn checkout(&self) -> Result<Object> {
+        self.pool.get().await.map_err(|e| {
+            // The pool gave up waiting for a new session to open (the connect future is
+            // dropped, so `create` never returns its error): the route is gone here too.
+            if matches!(
+                e,
+                deadpool::managed::PoolError::Timeout(deadpool::managed::TimeoutType::Create)
+            ) && self.shared.connected_once.load(Ordering::SeqCst)
+            {
+                self.shared.broken.store(true, Ordering::SeqCst);
+            }
+            map_pool_error(e)
+        })
     }
 }

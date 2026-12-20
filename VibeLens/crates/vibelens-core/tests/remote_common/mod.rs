@@ -187,6 +187,7 @@ pub fn kinds(events: &[QueryEvent]) -> Vec<&'static str> {
             QueryEvent::StatementDone { .. } => "done",
             QueryEvent::Finished { .. } => "finished",
             QueryEvent::Failed { .. } => "failed",
+            QueryEvent::Notice { .. } => "notice",
         })
         .collect()
 }

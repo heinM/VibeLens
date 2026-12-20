@@ -13,7 +13,7 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../../ipc/commands", () => ({ api, asError: (e: unknown) => e }));
 
-import { DDL_TAG, cancelQuery, executeOnEngine, invalidateAfterDdl, runsSql, statsFromEvent } from "../queryDispatch";
+import { DDL_TAG, cancelQuery, executeOnEngine, invalidateAfterDdl, runsSql, statsFromEvent, touchesConnection } from "../queryDispatch";
 import { record, type HistoryCtx } from "../useQueryRunner";
 import { useHistoryStore } from "../../store/useHistoryStore";
 import { schemaMetadataKey } from "../../lib/schemaCache";
@@ -208,5 +208,22 @@ describe("MySQL dispatch", () => {
     expect(qc.getQueryState(schemaMetadataKey("p2", "shop", "mysql"))?.isInvalidated).toBe(false);
     expect(qc.getQueryState(schemaMetadataKey("p1", "shop"))?.isInvalidated).toBe(false);
     expect(DDL_TAG.test("RENAME TABLE")).toBe(true);
+  });
+});
+
+describe("touchesConnection", () => {
+  it("is true when the connection was lost, or lost and re-opened", () => {
+    expect(touchesConnection({ type: "notice", message: "The connection was lost and re-opened." })).toBe(true);
+    expect(touchesConnection({ type: "failed", statementIndex: 0, error: { code: "not_connected", message: "The connection was lost while the statement was running." } })).toBe(true);
+  });
+
+  it("is false for ordinary results and ordinary failures", () => {
+    const evs: QueryEvent[] = [
+      { type: "started", queryId: "q", statementCount: 1 },
+      { type: "finished", elapsedMs: 1 },
+      { type: "failed", statementIndex: 0, error: { code: "database", message: "syntax error" } },
+      { type: "failed", statementIndex: null, error: { code: "cancelled", message: "cancelled" } },
+    ];
+    for (const ev of evs) expect(touchesConnection(ev)).toBe(false);
   });
 });

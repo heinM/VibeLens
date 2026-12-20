@@ -1,5 +1,6 @@
 use tauri::State;
 use tauri::ipc::Channel;
+use vibelens_core::connections::PgRun;
 use vibelens_core::model::*;
 use vibelens_core::sql::StatementClass;
 use vibelens_core::{CoreError, ErrorPayload};
@@ -103,32 +104,26 @@ pub async fn pg_execute(
         ));
     }
 
-    let handle = state
-        .connections
-        .pg(&profile_id, database.as_deref())
-        .await
-        .map_err(err)?;
     let run = state.running_queries.start();
     let (query_id, cancel) = (run.id.clone(), run.cancel.clone());
 
     let tx = super::stream::forward(&profile, &sql, on_event);
 
+    // Connecting is part of the run: the query id goes back at once, so Cancel works while the
+    // connection is still being opened, and a connection that was lost is dialed again there.
+    let connections = state.connections.clone();
     let qid = query_id.clone();
-    let tx_err = tx.clone();
     tauri::async_runtime::spawn(async move {
         // Registered for as long as this task runs: the entry goes when the statement ends.
         let _run = run;
-        if let Err(e) = handle
-            .execute_stream(qid.clone(), &sql, opts, cancel, tx)
-            .await
-        {
-            let _ = tx_err
-                .send(QueryEvent::Failed {
-                    statement_index: None,
-                    error: (&e).into(),
-                })
-                .await;
-        }
+        let run = PgRun {
+            profile_id: &profile_id,
+            database: database.as_deref(),
+            query_id: qid,
+            sql: &sql,
+            opts,
+        };
+        connections.pg_execute_stream(run, cancel, tx).await;
     });
     Ok(query_id)
 }

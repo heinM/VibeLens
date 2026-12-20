@@ -104,6 +104,16 @@ impl Drop for DialSlot<'_> {
 /// Safety valve for `valkey_scan`: stop after this many SCAN pages even if the cursor never ends.
 const MAX_SCAN_PAGES: usize = 2_000;
 
+/// One script the user runs on a PostgreSQL connection ([`ConnectionManager::pg_execute_stream`]).
+pub struct PgRun<'a> {
+    pub profile_id: &'a str,
+    /// `None` is the profile's own database.
+    pub database: Option<&'a str>,
+    pub query_id: String,
+    pub sql: &'a str,
+    pub opts: ExecOptions,
+}
+
 struct PgEntry {
     handle: Arc<PgHandle>,
     tunnel: Option<TunnelHandle>,
@@ -809,6 +819,94 @@ impl ConnectionManager {
         }
     }
 
+    /// Runs `sql` for the user on `(profile, database)` and streams the result into `tx`,
+    /// ending with exactly one `Finished` or `Failed` (unless the receiver goes away).
+    ///
+    /// Unlike [`pg`](Self::pg) followed by `execute_stream`, connecting is part of the run, so
+    /// `cancel` works while the connection is still being opened, and a connection whose route
+    /// has gone (dead SSH tunnel, VPN change) is dialed again: new tunnel, newly minted
+    /// credentials. That second attempt is made **only** when the first could not obtain a
+    /// session at all, so the script is never sent twice.
+    pub async fn pg_execute_stream(
+        &self,
+        run: PgRun<'_>,
+        cancel: CancellationToken,
+        tx: tokio::sync::mpsc::Sender<QueryEvent>,
+    ) {
+        let PgRun {
+            profile_id,
+            database,
+            query_id,
+            sql,
+            opts,
+        } = run;
+        let fail = |error: CoreError| QueryEvent::Failed {
+            statement_index: None,
+            error: (&error).into(),
+        };
+        let mut redialed = false;
+        loop {
+            let handle = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(CoreError::Cancelled),
+                h = self.pg(profile_id, database) => h,
+            };
+            let handle = match handle {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = tx.send(fail(e)).await;
+                    return;
+                }
+            };
+            if redialed {
+                let notice = QueryEvent::Notice {
+                    message: crate::pg::REOPENED_NOTICE.into(),
+                };
+                if tx.send(notice).await.is_err() {
+                    return;
+                }
+            }
+            let unsent = handle
+                .execute_stream_unsent(query_id.clone(), sql, &opts, &cancel, &tx, !redialed)
+                .await;
+            match unsent {
+                None => return,
+                // The pool could not open a session any more. `pg()` drops such a handle, so
+                // going round once more re-opens the tunnel and the pool.
+                Some(_) if !redialed && self.pg_route_lost(profile_id, database, &handle) => {
+                    tracing::info!(profile_id, "Postgres connection lost; dialing it again");
+                    redialed = true;
+                }
+                Some(e) => {
+                    let _ = tx.send(fail(e)).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `handle` is still the cached pool for `(profile, database)` but can no longer be used:
+    /// it reported its route as gone, or its SSH tunnel has ended.
+    fn pg_route_lost(
+        &self,
+        profile_id: &str,
+        database: Option<&str>,
+        handle: &Arc<PgHandle>,
+    ) -> bool {
+        let Ok(profile) = self.profiles.get(profile_id) else {
+            return false;
+        };
+        let key = (profile.id.clone(), profile.effective_database(database));
+        let st = self.lock();
+        match st.pg.get(&key) {
+            Some(e) if Arc::ptr_eq(&e.handle, handle) => {
+                handle.is_broken() || tunnel_dead(&e.tunnel)
+            }
+            // Already replaced or dropped by someone else: the next `pg()` dials anew.
+            _ => handle.is_broken(),
+        }
+    }
+
     /// Pool for `(profile, database)` of a MySQL connection, connecting lazily. `database`
     /// defaults to the profile's (required) database; the rule is the one the agent's approval
     /// card uses ([`ConnectionProfile::effective_database`]).
@@ -1229,7 +1327,11 @@ impl ConnectionManager {
             let mut st = self.lock();
             match st.pg.get(key) {
                 None => return None,
-                Some(e) if e.signature == signature && !tunnel_dead(&e.tunnel) => {
+                Some(e)
+                    if e.signature == signature
+                        && !tunnel_dead(&e.tunnel)
+                        && !e.handle.is_broken() =>
+                {
                     return Some(e.handle.clone());
                 }
                 Some(_) => st.pg.remove(key),

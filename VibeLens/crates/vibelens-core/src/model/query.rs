@@ -162,6 +162,11 @@ pub enum QueryEvent {
         cost_usd_estimate: Option<f64>,
         engine_query_id: Option<String>,
     },
+    /// Something the user should know that is not an error, in plain words (PostgreSQL: "The
+    /// connection was lost and re-opened."). Carries no result data; other engines never send it.
+    Notice {
+        message: String,
+    },
     Finished {
         elapsed_ms: u64,
     },

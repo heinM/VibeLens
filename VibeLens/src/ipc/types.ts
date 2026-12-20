@@ -412,6 +412,8 @@ export type QueryEvent =
       costUsdEstimate: number | null;
       engineQueryId: string | null;
     }
+  /** Something to tell the user that is not an error (PostgreSQL: the connection was lost and re-opened). */
+  | { type: "notice"; message: string }
   | { type: "finished"; elapsedMs: number }
   | { type: "failed"; statementIndex: number | null; error: ErrorPayload };
 

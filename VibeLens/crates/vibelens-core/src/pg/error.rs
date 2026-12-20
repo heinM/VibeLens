@@ -92,9 +92,19 @@ pub(super) fn map_pg_error(e: &tokio_postgres::Error) -> CoreError {
 /// happens before the first statement ran, so the run may be retried on a fresh connection.
 pub(super) fn is_connection_lost(e: &tokio_postgres::Error) -> bool {
     if let Some(db) = e.as_db_error() {
-        // Class 08 (connection exception), admin shutdown / crash, idle_session_timeout.
+        // Class 08 (connection exception), admin shutdown / crash, idle_session_timeout, and
+        // only when the server ended the session with it (FATAL or PANIC). The same codes at
+        // ERROR level are a statement's own failure on a healthy session: dblink or
+        // postgres_fdw failing to reach *their* server report 08001 / 08006 that way.
+        let fatal = match db.parsed_severity() {
+            Some(s) => matches!(
+                s,
+                tokio_postgres::error::Severity::Fatal | tokio_postgres::error::Severity::Panic
+            ),
+            None => matches!(db.severity(), "FATAL" | "PANIC"),
+        };
         let c = db.code().code();
-        return c.starts_with("08") || matches!(c, "57P01" | "57P02" | "57P05");
+        return fatal && (c.starts_with("08") || matches!(c, "57P01" | "57P02" | "57P05"));
     }
     if e.is_closed() {
         return true;
@@ -105,7 +115,13 @@ pub(super) fn is_connection_lost(e: &tokio_postgres::Error) -> bool {
             use std::io::ErrorKind::*;
             return matches!(
                 io.kind(),
-                BrokenPipe | ConnectionReset | ConnectionAborted | NotConnected | UnexpectedEof
+                BrokenPipe
+                    | ConnectionReset
+                    | ConnectionAborted
+                    | NotConnected
+                    | UnexpectedEof
+                    // What a socket reports once its keepalive probes went unanswered.
+                    | TimedOut
             );
         }
         cur = c.source();

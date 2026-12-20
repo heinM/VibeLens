@@ -5,8 +5,8 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use deadpool::managed::{self, Metrics, RecycleError, RecycleResult};
 use secrecy::ExposeSecret;
@@ -21,8 +21,12 @@ use crate::model::ResolvedCredentials;
 use crate::ports::CredentialFn;
 
 /// Connections that were reset when they were returned but then sat idle this long are pinged
-/// (`SELECT 1`) when checked out again.
-const RECYCLE_PING_AFTER: Duration = Duration::from_secs(30);
+/// (`SELECT 1`) when checked out again. Short, because a laptop sleep or a VPN change kills
+/// sessions without closing them, and a query sent down such a socket gets no answer.
+const RECYCLE_PING_AFTER: Duration = Duration::from_secs(10);
+/// How long a session gets to answer a liveness check (the ping here, the per-run setup round
+/// trip in `exec`). A session that stays silent this long is treated as dead.
+pub(super) const LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound for one session reset round trip.
 const RESET_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often to retry while the server answers "starting up" (Aurora/Neon resuming).
@@ -45,9 +49,36 @@ pub(super) struct Shared {
     /// assigned); resets then leave the session role alone and instead check that
     /// `current_user` is still the one the connection opened with (see [`PgConn::role`]).
     pub reset_authorization: AtomicBool,
+    /// When a session of this pool was last found dead. Sessions that have not answered since
+    /// then died with it more often than not (sleep, network change), so [`PgManager::recycle`]
+    /// drops them without spending a liveness timeout on each.
+    pub suspect_before: Mutex<Option<Instant>>,
+    /// A dead session was replaced since the last run looked; the run tells the user.
+    pub reopened: AtomicBool,
+    /// The first session was opened, so later failures to open one mean the route is gone.
+    pub connected_once: AtomicBool,
+    /// A new session could not be opened after the pool had been working: the tunnel or the
+    /// route is gone. The connection manager then dials the whole connection again.
+    pub broken: AtomicBool,
 }
 
 impl Shared {
+    /// A session was found dead: everything that has not answered since is suspect.
+    pub(super) fn mark_lost(&self) {
+        *self
+            .suspect_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.reopened.store(true, Ordering::SeqCst);
+    }
+
+    fn is_suspect(&self, verified: Instant) -> bool {
+        self.suspect_before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| verified < t)
+    }
+
     /// The endpoint is a capitec/pg-proxy in shunt mode: `BEGIN`, `COMMIT` and `ROLLBACK` are
     /// refused, so read-only runs and session resets must work without them.
     pub(super) fn no_transactions(&self) -> bool {
@@ -80,6 +111,8 @@ pub(super) struct PgConn {
     /// either, so it compares against this and the connection is discarded on any difference.
     /// `None` (the proxy would not say) makes such a reset discard the connection.
     pub role: Option<String>,
+    /// When the server last answered on this session (see [`Shared::suspect_before`]).
+    pub verified: Instant,
 }
 
 impl Deref for PgConn {
@@ -231,6 +264,7 @@ impl managed::Manager for PgManager {
         let shared = Arc::clone(&self.shared);
         async move {
             let client = shared.connect_new().await?;
+            shared.connected_once.store(true, Ordering::SeqCst);
             let role = if shared.behind_pgproxy() {
                 current_user(&client).await
             } else {
@@ -240,6 +274,7 @@ impl managed::Manager for PgManager {
                 client,
                 reset_done: false,
                 role,
+                verified: Instant::now(),
             })
         }
     }
@@ -262,24 +297,41 @@ impl managed::Manager for PgManager {
         conn.reset_done = false;
         let stale = metrics.last_used() > RECYCLE_PING_AFTER;
         async move {
-            let client = &conn.client;
-            if client.is_closed() {
+            if conn.client.is_closed() {
+                shared.reopened.store(true, Ordering::SeqCst);
                 return Err(RecycleError::Message("connection closed".into()));
+            }
+            if shared.is_suspect(conn.verified) {
+                return Err(RecycleError::Message(
+                    "connection not heard from since another one was lost".into(),
+                ));
             }
             if needs_reset {
                 shared
                     .reset_session(conn)
                     .await
-                    .map_err(|e| RecycleError::Message(e.into()))
+                    .map_err(|e| RecycleError::Message(e.into()))?;
+                conn.verified = Instant::now();
+                Ok(())
             } else if stale {
-                match tokio::time::timeout(Duration::from_secs(5), client.simple_query("SELECT 1"))
-                    .await
-                {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err(e)) => Err(RecycleError::Message(
-                        format!("ping failed: {}", error_chain(&e)).into(),
-                    )),
-                    Err(_) => Err(RecycleError::Message("ping timed out".into())),
+                let ping =
+                    tokio::time::timeout(LIVENESS_TIMEOUT, conn.client.simple_query("SELECT 1"))
+                        .await;
+                match ping {
+                    Ok(Ok(_)) => {
+                        conn.verified = Instant::now();
+                        Ok(())
+                    }
+                    Ok(Err(e)) => {
+                        shared.mark_lost();
+                        Err(RecycleError::Message(
+                            format!("ping failed: {}", error_chain(&e)).into(),
+                        ))
+                    }
+                    Err(_) => {
+                        shared.mark_lost();
+                        Err(RecycleError::Message("ping timed out".into()))
+                    }
                 }
             } else {
                 Ok(())
@@ -406,11 +458,12 @@ pub(super) fn build_config(
         params.options.connect_timeout_secs.max(1),
     ));
     // TCP keepalives stop NAT gateways, load balancers (AWS NLB: 350 s) and corporate firewalls
-    // from silently dropping idle sessions, and detect a dead peer in ~2 minutes instead of the
-    // OS default (8-9 probes) so a stale pooled connection is found by the driver, not by a query.
+    // from silently dropping idle sessions, and detect a dead peer within a minute (30 s idle,
+    // then three probes 10 s apart) instead of the OS default of two hours. This is what ends a
+    // statement that is waiting for an answer from a server the network no longer reaches.
     cfg.keepalives(true);
-    cfg.keepalives_idle(Duration::from_secs(60));
-    cfg.keepalives_interval(Duration::from_secs(20));
+    cfg.keepalives_idle(Duration::from_secs(30));
+    cfg.keepalives_interval(Duration::from_secs(10));
     cfg.keepalives_retries(3);
     cfg.ssl_mode(if tls_enabled {
         SslMode::Require
@@ -471,6 +524,11 @@ impl Shared {
                     if starting && attempt < STARTUP_RETRIES {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
+                    }
+                    // No answer from the server at all (as opposed to a refusal such as "too
+                    // many clients") after the pool had been working: the route is gone.
+                    if e.as_db_error().is_none() && self.connected_once.load(Ordering::SeqCst) {
+                        self.broken.store(true, Ordering::SeqCst);
                     }
                     return Err(map_pg_error(&e));
                 }
@@ -661,6 +719,22 @@ mod tests {
         assert_eq!(cfg.get_dbname(), Some("app"));
     }
 
+    /// A peer that vanished mid-statement is noticed within a minute: 30 s idle, then three
+    /// unanswered probes 10 s apart.
+    #[tokio::test]
+    async fn keepalives_find_a_dead_peer_within_a_minute() {
+        let p = params("db.example.com", "db.example.com");
+        let c = creds();
+        let ep = endpoint(&p, &c).expect("endpoint");
+        let cfg = build_config(&p, &c, &ep, &[], true).expect("config");
+        assert!(cfg.get_keepalives());
+        let idle = cfg.get_keepalives_idle();
+        let interval = cfg.get_keepalives_interval().expect("interval");
+        let retries = cfg.get_keepalives_retries().expect("retries");
+        assert!(idle + interval * retries <= Duration::from_secs(60));
+        assert!(cfg.get_connect_timeout().is_some());
+    }
+
     #[tokio::test]
     async fn direct_connection_dials_the_host_itself() {
         let p = params("db.example.com", "db.example.com");
@@ -814,6 +888,10 @@ mod tests {
             server_version: OnceLock::new(),
             full_reset: AtomicBool::new(true),
             reset_authorization: AtomicBool::new(false),
+            suspect_before: Mutex::new(None),
+            reopened: AtomicBool::new(false),
+            connected_once: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
         }));
         let shared = Arc::clone(&manager.shared);
         let conn = managed::Manager::create(&manager).await.expect("connect");

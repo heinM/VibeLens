@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::PgHandle;
 use super::codec::CellValue;
-use super::connect::{Object, Shared};
-use super::error::{is_connection_lost, map_pg_error, map_pool_error};
+use super::connect::{LIVENESS_TIMEOUT, Object, Shared};
+use super::error::{error_chain, is_connection_lost, map_pg_error};
 use crate::error::{CoreError, ErrorPayload, Result};
 use crate::model::*;
 
@@ -35,6 +35,21 @@ pub(super) enum End {
     },
     /// The result receiver went away; nobody is listening for a terminal event.
     Gone,
+    /// No session could be obtained, so nothing was sent to the server. The connection manager
+    /// may dial the connection again (new tunnel, new credentials) and run the script there.
+    Unsent(CoreError),
+}
+
+/// What the user reads when a dead session was replaced on the way to running their statement.
+pub(crate) const REOPENED_NOTICE: &str = "The connection was lost and re-opened.";
+
+/// The error for a statement whose session died after the statement was sent.
+fn lost_mid_statement(e: &tokio_postgres::Error) -> CoreError {
+    CoreError::NotConnected(format!(
+        "The connection was lost while the statement was running. It may or may not have \
+         completed, so it was not sent again; check before you re-run it. ({})",
+        error_chain(e)
+    ))
 }
 
 enum Outcome {
@@ -76,7 +91,11 @@ enum Stop {
 
 impl From<tokio_postgres::Error> for Stop {
     fn from(e: tokio_postgres::Error) -> Self {
-        Stop::Failed(map_pg_error(&e))
+        if is_connection_lost(&e) {
+            Stop::Failed(lost_mid_statement(&e))
+        } else {
+            Stop::Failed(map_pg_error(&e))
+        }
     }
 }
 
@@ -679,6 +698,13 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
             fail(None, map_pg_error(e))
         }
     };
+    // The setup round trip doubles as the liveness check: it is never the user's statement, so
+    // a session that does not answer it (a socket the network silently dropped) is replaced.
+    let silent = || {
+        Outcome::Stale(CoreError::NotConnected(
+            "the database session did not answer".into(),
+        ))
+    };
     // Read-only without a transaction: each statement's implicit transaction is read-only
     // because the session default says so (server-enforced), checked after every statement.
     let ro_session = opts.read_only && no_transactions;
@@ -692,8 +718,10 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
     if ro_session {
         let t = timeout_ms.map_or_else(|| "DEFAULT".to_string(), |ms| ms.to_string());
         let setup = format!("SET default_transaction_read_only = on; SET statement_timeout = {t}");
-        if let Err(e) = client.batch_execute(&setup).await {
-            return setup_failed(&e);
+        match tokio::time::timeout(LIVENESS_TIMEOUT, client.batch_execute(&setup)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return setup_failed(&e),
+            Err(_) => return silent(),
         }
     } else if opts.read_only {
         let t = timeout_ms.map_or_else(|| "DEFAULT".to_string(), |ms| ms.to_string());
@@ -701,8 +729,9 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
             "BEGIN READ ONLY; SET LOCAL statement_timeout = {t}; \
              SELECT pg_catalog.transaction_timestamp()::text"
         );
-        match client.simple_query(&setup).await {
-            Ok(msgs) => {
+        match tokio::time::timeout(LIVENESS_TIMEOUT, client.simple_query(&setup)).await {
+            Err(_) => return silent(),
+            Ok(Ok(msgs)) => {
                 ro_tx_start = msgs.iter().rev().find_map(|m| match m {
                     SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
                     _ => None,
@@ -714,7 +743,7 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
                     );
                 }
             }
-            Err(e) => return setup_failed(&e),
+            Ok(Err(e)) => return setup_failed(&e),
         }
     } else {
         // `SET ... = DEFAULT` rather than `RESET ...`: same effect, but pg-proxy skips `SET`
@@ -723,8 +752,10 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
             || "SET statement_timeout = DEFAULT".to_string(),
             |ms| format!("SET statement_timeout = {ms}"),
         );
-        if let Err(e) = client.batch_execute(&setup).await {
-            return setup_failed(&e);
+        match tokio::time::timeout(LIVENESS_TIMEOUT, client.batch_execute(&setup)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return setup_failed(&e),
+            Err(_) => return silent(),
         }
     }
 
@@ -989,11 +1020,19 @@ impl PgHandle {
             let obj: Object = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return End::Failed { statement_index: None, error: CoreError::Cancelled },
-                r = self.pool.get() => match r {
+                r = self.checkout() => match r {
                     Ok(c) => c,
-                    Err(e) => return End::Failed { statement_index: None, error: map_pool_error(e) },
+                    Err(e) => return End::Unsent(e),
                 },
             };
+            // A dead session was replaced on the way here (by the pool, or by the retry below).
+            if self.shared.reopened.swap(false, Ordering::SeqCst) {
+                let _ = tx
+                    .send(QueryEvent::Notice {
+                        message: REOPENED_NOTICE.into(),
+                    })
+                    .await;
+            }
             let conn = PooledConn::new(obj, Arc::clone(&self.shared));
             let progress = AtomicUsize::new(NO_STATEMENT);
             let txstate = AtomicU8::new(TX_CLEAN);
@@ -1026,10 +1065,11 @@ impl PgHandle {
 
             return match outcome {
                 None => {
-                    // The query future was cancelled mid-protocol: ask the server to stop it, then
-                    // discard the connection so a late cancel can never hit someone else's query.
-                    self.shared.cancel_backend(conn.token.clone()).await;
-                    conn.discard();
+                    // The query future was cancelled mid-protocol. Control goes back to the user
+                    // now: dropping the guard asks the server to stop the statement in the
+                    // background (bounded, so a dead network cannot hold anything up) and then
+                    // closes the session, so a late cancel can never hit someone else's query.
+                    drop(conn);
                     End::Failed {
                         statement_index: current,
                         error: CoreError::Cancelled,
@@ -1037,15 +1077,13 @@ impl PgHandle {
                 }
                 Some(Outcome::Stale(error)) => {
                     conn.discard();
+                    self.shared.mark_lost();
                     if stale_retries < STALE_RETRIES {
                         stale_retries += 1;
                         tracing::info!(error = %error, "pooled Postgres connection was dead; retrying on a fresh one");
                         continue;
                     }
-                    End::Failed {
-                        statement_index: None,
-                        error,
-                    }
+                    End::Unsent(error)
                 }
                 Some(Outcome::Done) => {
                     conn.release();
@@ -1098,6 +1136,16 @@ impl PgHandle {
                 }) => {
                     // Every error path leaves the session idle or loses the connection. The pool's
                     // reset on the next checkout is the backstop for what this cannot see.
+                    // The session died under the statement: the others in the pool that have not
+                    // answered since are suspect too.
+                    if conn.client().is_none_or(Client::is_closed) {
+                        self.shared.mark_lost();
+                        conn.discard();
+                        return End::Failed {
+                            statement_index,
+                            error,
+                        };
+                    }
                     let tx_dirty = txstate.load(Ordering::SeqCst) != TX_CLEAN;
                     let clean = if opts.read_only && no_transactions && !tx_dirty {
                         conn.clear_read_only_session().await
@@ -1166,10 +1214,58 @@ impl PgHandle {
                 error: ErrorPayload::from(&error),
             },
             End::Gone => return Ok(()),
+            End::Unsent(error) => QueryEvent::Failed {
+                statement_index: None,
+                error: ErrorPayload::from(&error),
+            },
         };
         // If the receiver vanished between the last event and now there is nobody to tell.
         let _ = tx.send(terminal).await;
         Ok(())
+    }
+
+    /// [`execute_stream`](Self::execute_stream) for a caller that can open the connection again:
+    /// `Some(error)` means no session could be obtained, **nothing was sent to the server** and
+    /// no terminal event was emitted, so the same script may be run on a freshly dialed handle.
+    /// `announce` sends `Started` (off for that second attempt).
+    pub async fn execute_stream_unsent(
+        &self,
+        query_id: String,
+        sql: &str,
+        opts: &ExecOptions,
+        cancel: &CancellationToken,
+        tx: &mpsc::Sender<QueryEvent>,
+        announce: bool,
+    ) -> Option<CoreError> {
+        let statements = split_script(sql);
+        if announce
+            && tx
+                .send(QueryEvent::Started {
+                    query_id,
+                    statement_count: statements.len(),
+                })
+                .await
+                .is_err()
+        {
+            return None;
+        }
+        let t0 = Instant::now();
+        let terminal = match self.run(&statements, opts, cancel, tx).await {
+            End::Finished => QueryEvent::Finished {
+                elapsed_ms: elapsed_ms(t0),
+            },
+            End::Failed {
+                statement_index,
+                error,
+            } => QueryEvent::Failed {
+                statement_index,
+                error: ErrorPayload::from(&error),
+            },
+            End::Gone => return None,
+            End::Unsent(error) => return Some(error),
+        };
+        let _ = tx.send(terminal).await;
+        None
     }
 
     /// Bounded, materialised execution: the result of the last statement that returns rows
@@ -1209,7 +1305,7 @@ impl PgHandle {
             End::Finished => collected
                 .into_result()
                 .ok_or_else(|| CoreError::Other("no statement produced a result".into())),
-            End::Failed { error, .. } => Err(error),
+            End::Failed { error, .. } | End::Unsent(error) => Err(error),
             End::Gone => Err(CoreError::Other("result collector went away".into())),
         }
     }
