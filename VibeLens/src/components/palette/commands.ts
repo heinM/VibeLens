@@ -14,6 +14,8 @@ export interface CommandActions {
   newConnection: () => void;
   /** Opens the importer (DataGrip, DBeaver, Azure Data Studio, pgAdmin, pg_service.conf). */
   importConnections?: () => void;
+  /** Opens Export connections (a file to share; it never holds a password or key). */
+  exportConnections?: () => void;
   /** Native picker, then copies the chosen files into the workspace folder. */
   importWorkspaceFiles?: () => void;
   openSettings: () => void;
@@ -73,6 +75,9 @@ export function buildCommands(env: CommandEnv): PaletteItem[] {
   );
   if (a.importConnections) {
     out.push(cmd("import-connections", "Create", "Import connections…", { icon: "newConnection", run: a.importConnections, search: "import migrate datagrip dbeaver azure data studio pgadmin pg_service switch" }));
+  }
+  if (a.exportConnections) {
+    out.push(cmd("export-connections", "Create", "Export connections…", { icon: "newConnection", run: a.exportConnections, search: "export share connections file teammate backup move another machine" }));
   }
   if (env.hasValkeyProfile) out.push(cmd("new-valkey", "Create", "New Valkey console", { icon: "newTab", run: a.newValkeyConsole, search: "redis cli" }));
 

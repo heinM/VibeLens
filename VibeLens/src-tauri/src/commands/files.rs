@@ -52,7 +52,7 @@ pub async fn export_file(
 
 /// Exports often contain customer data: create them owner-read/write only (0600) on unix.
 /// (Windows inherits the destination folder's ACL, normally the user's profile.)
-async fn write_private(path: &std::path::Path, bytes: Vec<u8>) -> std::io::Result<()> {
+pub(super) async fn write_private(path: &std::path::Path, bytes: Vec<u8>) -> std::io::Result<()> {
     let path = path.to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
         use std::io::Write;

@@ -1,7 +1,7 @@
 import { hasAccessTab, openAccessTab } from "../access/runAccess";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, Ellipsis, FlaskConical, Import, Layers, Plus } from "lucide-react";
+import { ChevronDown, ChevronRight, Ellipsis, FlaskConical, Import, Layers, Plus, Share } from "lucide-react";
 import { useUIStore } from "../../store/useUIStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import { useConnect, useConnectionStatuses, useDisconnect } from "../../hooks/useConnectionStatus";
@@ -190,6 +190,9 @@ export function ProfileList() {
             </IconButton>
             <IconButton label="Import connections" onClick={() => useUIStore.getState().setImportOpen(true)}>
               <Import className="size-4" />
+            </IconButton>
+            <IconButton label="Export connections to a file (no passwords)" onClick={() => useUIStore.getState().setExportOpen(true)}>
+              <Share className="size-4" />
             </IconButton>
             <IconButton label="New connection" onClick={() => openWizard()}>
               <Plus className="size-4" />

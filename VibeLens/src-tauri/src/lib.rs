@@ -94,6 +94,7 @@ pub fn run() {
             commands::import::import_choose_file,
             commands::import::import_text,
             commands::import::import_save,
+            commands::import::export_connections,
             commands::iceberg::ice_list_namespaces,
             commands::iceberg::ice_list_tables,
             commands::iceberg::ice_describe_table,

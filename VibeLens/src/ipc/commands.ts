@@ -64,6 +64,9 @@ export const api = {
   /** Native open dialog; null when cancelled. */
   importChooseFile: () => invoke<T.ImportReport | null>("import_choose_file"),
   importText: (text: string) => invoke<T.ImportReport>("import_text", { text }),
+  /** Writes the chosen connections (null: all) to a file the user picks. Rust reads the profiles
+   *  and builds the file; the vault is never read, so no secret is written. null = cancelled. */
+  exportConnections: (ids: string[] | null) => invoke<T.ExportConnectionsResult | null>("export_connections", { ids }),
   importSave: (selections: { profile: T.ConnectionProfile; source: T.ImportSource | null }[]) =>
     invoke<T.ImportSaveResult>("import_save", { selections }),
 

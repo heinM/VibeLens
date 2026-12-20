@@ -120,7 +120,8 @@ export interface MysqlOptions {
 }
 
 // ---------- import ----------
-export type ImportSource = "dataGrip" | "dBeaver" | "azureDataStudio" | "pgAdmin" | "pgService";
+/** `vibeLens`: a connections file written by VibeLens's own Export connections. */
+export type ImportSource = "dataGrip" | "dBeaver" | "azureDataStudio" | "pgAdmin" | "pgService" | "vibeLens";
 
 export interface ImportCandidate {
   source: ImportSource;
@@ -143,6 +144,14 @@ export interface ImportReport {
   candidates: ImportCandidate[];
   skipped: SkippedEntry[];
   error: string | null;
+}
+
+/** What `export_connections` wrote. The file holds settings only, never a secret. */
+export interface ExportConnectionsResult {
+  path: string;
+  exported: number;
+  /** Connections that were not written, with the reason. */
+  leftOut: SkippedEntry[];
 }
 
 export interface ImportSaveResult {

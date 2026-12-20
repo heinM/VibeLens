@@ -9,6 +9,7 @@ import { ENGINE_SHORT } from "../../lib/engines";
 import { useUIStore } from "../../store/useUIStore";
 import { Badge, Button, Dialog, EnvBadge, ErrorBox, Spinner } from "../ui";
 import { Notice, Switch } from "../ui/formKit";
+import { profileTarget } from "./shareConnections";
 
 export const SOURCE_LABEL: Record<ImportSource, string> = {
   dataGrip: "DataGrip / IntelliJ",
@@ -16,6 +17,7 @@ export const SOURCE_LABEL: Record<ImportSource, string> = {
   azureDataStudio: "Azure Data Studio",
   pgAdmin: "pgAdmin 4",
   pgService: "pg_service.conf",
+  vibeLens: "VibeLens connections file",
 };
 
 const ENGINE_LABEL = ENGINE_SHORT;
@@ -25,9 +27,7 @@ const keyOf = (c: ImportCandidate) => c.profile.id;
 
 /** `host:port/db` the way people read it. */
 export function endpointOf(c: ImportCandidate): string {
-  const p = c.profile;
-  const db = p.engine === "postgres" && p.database ? `/${p.database}` : "";
-  return `${p.host}:${p.port}${db}`;
+  return profileTarget(c.profile);
 }
 
 /** The name to save: optionally prefixed with the source folder (`Prod / orders`). */
@@ -193,7 +193,7 @@ export function ImportDialog() {
       ) : (
         <div className="space-y-3">
           <p className="text-[12px] leading-snug text-muted">
-            VibeLens looked in the usual places for DataGrip and other JetBrains IDEs, DBeaver, Azure Data Studio, pgAdmin (servers.json export) and pg_service.conf. Postgres and Redis/Valkey connections can be imported.
+            VibeLens looked in the usual places for DataGrip and other JetBrains IDEs, DBeaver, Azure Data Studio, pgAdmin (servers.json export) and pg_service.conf; Postgres and Redis/Valkey connections can be imported from those. To add connections a teammate exported from VibeLens, use Choose file… and pick their file.
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <Button size="sm" onClick={() => void scan()} loading={scanning}>
@@ -234,7 +234,7 @@ export function ImportDialog() {
             </div>
           ) : reports.length === 0 ? (
             <p className="py-4 text-[12px] text-muted">
-              Nothing found in the usual places. Use <span className="font-medium text-fg">Choose file…</span> for a dataSources.xml, data-sources.json, settings.json, servers.json or pg_service.conf, or paste DataGrip&rsquo;s copied data sources.
+              Nothing found in the usual places. Use <span className="font-medium text-fg">Choose file…</span> for a VibeLens connections file, a dataSources.xml, data-sources.json, settings.json, servers.json or pg_service.conf, or paste DataGrip&rsquo;s copied data sources.
             </p>
           ) : (
             <div className="space-y-3">
@@ -327,7 +327,7 @@ export function ImportDialog() {
 
           {chosen.length > 0 && (
             <Notice tone="info">
-              Passwords are not imported: the other tools keep them in your keychain or their own encrypted stores. {needSecrets > 0 ? `${needSecrets} of these need one; add it by editing the connection after import.` : ""} Imported connections get AI access <span className="font-medium">schema only</span>; review it per connection.
+              Passwords are not imported: other tools keep them in your keychain or their own encrypted stores, and a VibeLens connections file never holds one. {needSecrets > 0 ? `${needSecrets} of these need one; add it by editing the connection after import.` : ""} Imported connections get AI access <span className="font-medium">schema only</span> at most and personal-data masking on; review them per connection.
             </Notice>
           )}
         </div>

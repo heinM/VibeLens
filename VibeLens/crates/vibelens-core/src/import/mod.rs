@@ -8,6 +8,7 @@
 //! | Azure Data Studio   | `azuredatastudio/User/settings.json` (`datasource.connections`, PostgreSQL extension) |
 //! | pgAdmin 4           | a `servers.json` export (*Tools → Import/Export Servers*)           |
 //! | libpq               | `~/.pg_service.conf` / `$PGSERVICEFILE`                             |
+//! | VibeLens            | a connections file written by *Export connections* ([`vibelens`])   |
 //!
 //! Only Postgres-wire and Redis/Valkey connections are imported; everything else is reported as
 //! skipped with the reason. **Passwords are never imported**: the source tools keep them in the
@@ -25,6 +26,7 @@ mod dbeaver;
 mod jdbc;
 mod pgadmin;
 mod pgservice;
+pub mod vibelens;
 mod xml;
 
 use std::path::{Path, PathBuf};
@@ -45,6 +47,8 @@ pub enum ImportSource {
     AzureDataStudio,
     PgAdmin,
     PgService,
+    /// A connections file exported by VibeLens itself ([`vibelens`]).
+    VibeLens,
 }
 
 impl ImportSource {
@@ -55,6 +59,7 @@ impl ImportSource {
             ImportSource::AzureDataStudio => "Azure Data Studio",
             ImportSource::PgAdmin => "pgAdmin 4",
             ImportSource::PgService => "pg_service.conf",
+            ImportSource::VibeLens => "VibeLens file",
         }
     }
 }
@@ -390,6 +395,20 @@ impl Draft {
 /// `dataSources.local.xml` / `sshConfigs.xml`, which the caller passes as `extra`).
 pub fn parse_text(source: ImportSource, text: &str, file: &str, extra: &Extra) -> ImportReport {
     let parsed = match source {
+        // VibeLens's own format holds whole profiles, not drafts to be mapped.
+        ImportSource::VibeLens => {
+            let (candidates, skipped, error) = match vibelens::parse(text, file) {
+                Ok((candidates, skipped)) => (candidates, skipped, None),
+                Err(e) => (Vec::new(), Vec::new(), Some(e)),
+            };
+            return ImportReport {
+                source,
+                path: file.to_string(),
+                candidates,
+                skipped,
+                error,
+            };
+        }
         ImportSource::DataGrip => datagrip::parse(text, extra),
         ImportSource::DBeaver => dbeaver::parse(text),
         ImportSource::AzureDataStudio => ads::parse(text),
@@ -434,6 +453,9 @@ pub fn detect(file_name: &str, text: &str) -> Option<ImportSource> {
         .unwrap_or(file_name)
         .to_ascii_lowercase();
     let t = text.trim_start();
+    if vibelens::looks_like(text) {
+        return Some(ImportSource::VibeLens);
+    }
     if name.starts_with("datasources") && name.ends_with(".xml")
         || (t.starts_with('<') && t.contains("<data-source"))
     {
@@ -494,7 +516,7 @@ pub fn parse_file(source: Option<ImportSource>, path: &Path, home: Option<&Path>
             candidates: Vec::new(),
             skipped: Vec::new(),
             error: Some(
-                "not a file VibeLens can import connections from (DataGrip dataSources.xml, DBeaver data-sources.json, Azure Data Studio settings.json, pgAdmin servers.json, pg_service.conf)".into(),
+                "not a file VibeLens can import connections from (a VibeLens connections file, DataGrip dataSources.xml, DBeaver data-sources.json, Azure Data Studio settings.json, pgAdmin servers.json, pg_service.conf)".into(),
             ),
         };
     };
@@ -682,6 +704,19 @@ fn auth_user(a: &AuthMethod) -> &str {
 }
 
 fn same_target(a: &ConnectionProfile, b: &ConnectionProfile) -> bool {
+    // Iceberg and Redshift leave host, port and auth empty: what they connect to is in their
+    // own options, so comparing endpoints would call every one of them a duplicate.
+    match a.engine {
+        EngineKind::Iceberg => {
+            return b.engine == EngineKind::Iceberg
+                && a.iceberg.as_ref().map(|o| &o.catalog)
+                    == b.iceberg.as_ref().map(|o| &o.catalog);
+        }
+        EngineKind::Redshift => {
+            return b.engine == EngineKind::Redshift && a.redshift == b.redshift;
+        }
+        EngineKind::Postgres | EngineKind::Valkey | EngineKind::Mysql => {}
+    }
     a.engine == b.engine
         && a.host.eq_ignore_ascii_case(&b.host)
         && a.port == b.port
