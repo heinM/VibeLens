@@ -918,7 +918,15 @@ mod tests {
                 pgproxy: Some(RedshiftProxyOptions {
                     token_login: true,
                     health_url: Some("https://pgproxy.internal:8080".into()),
-                    ca_cert_path: Some("/Users/someone/certs/proxy-ca.pem".into()),
+                    ca_cert_path: Some(
+                        // Redshift requires an absolute path, and what is absolute differs by OS.
+                        if cfg!(windows) {
+                            r"C:\certs\proxy-ca.pem"
+                        } else {
+                            "/Users/someone/certs/proxy-ca.pem"
+                        }
+                        .into(),
+                    ),
                 }),
             },
         ));
