@@ -75,6 +75,15 @@ describe("Permissions tab", () => {
     expect(html).not.toContain(">MAINTAIN</th>");
   });
 
+  it("shows what the privileges read could not make out, next to the grants it could", () => {
+    const warning = "2 grants were left out because they could not be read as text. Use a SQL tab to see them.";
+    const html = renderTab(orders, { found: true, ownerOid: null, isDefault: false, versionNum: null, columnAcls: 0, held: new Map([["16385", new Map([["SELECT", false]])]]), grantors: new Map(), warnings: [warning] });
+    expect(html).toContain(warning);
+    expect(html).toContain('aria-label="SELECT for readers: granted"');
+    // No version was read: MAINTAIN is not offered.
+    expect(html).not.toContain(">MAINTAIN</th>");
+  });
+
   it("says when the object is gone", () => {
     const html = renderTab(orders, { found: false, ownerOid: null, isDefault: false, versionNum: null, columnAcls: 0, held: new Map(), grantors: new Map(), warnings: [] });
     expect(html).toContain("was not found in database shop");

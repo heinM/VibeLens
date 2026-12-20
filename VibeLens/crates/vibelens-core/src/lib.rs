@@ -48,3 +48,6 @@ mod test_services;
 
 #[cfg(test)]
 mod access_statements_test;
+
+#[cfg(test)]
+mod permissions_masking_test;

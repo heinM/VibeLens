@@ -33,6 +33,10 @@ const schema: PgObject = { kind: "schema", schema: "", name: "sales", args: null
 const fn: PgObject = { kind: "function", schema: "sales", name: "total", args: "a integer, VARIADIC b text[]" };
 const role = { oid: "16385", name: "readers" };
 const pub = { oid: PUBLIC_OID, name: "PUBLIC" };
+// A masked cell exactly as Rust sends it (masking/mod.rs `masked_cell`; permissions_masking_test.rs
+// shows which names become one), and a cut one.
+const masked = (kind: string, hint: string | null = null): Cell => ({ $masked: { kind, hint } }) as unknown as Cell;
+const cut: Cell = { $truncated: { kind: "text", bytes: 2000000, preview: "a integer, b integer" } } as unknown as Cell;
 const ACL_COLS = ["owner_oid", "acl_default", "grantee_oid", "grantor_oid", "privilege", "grantable", "version_num", "column_acls"];
 
 describe("naming an object in a statement", () => {
@@ -95,6 +99,51 @@ describe("reading the privileges of an object", () => {
     expect([empty.found, empty.held.size]).toEqual([true, 0]);
     expect(parseAcl({ acl: ok(ACL_COLS, []) }).found).toBe(false);
     expect(parseAcl({ acl: { ok: false, error: "permission denied" } }).warnings[0]).toMatch(/permission denied/);
+    expect(empty.warnings).toEqual([]);
+  });
+  it("reads oids of every length, as text or as numbers, without a warning", () => {
+    const oids = ["0", "7", "10", "16384", "123456789", "999999999", "1000000008", "4294967295"];
+    const acl = parseAcl({ acl: ok(ACL_COLS, [...oids.map((o) => ["4294967295", true, o, "1234567897", "USAGE", true, "170011", "0"] as Cell[]), ["4294967295", true, 16390, 10, "CREATE", false, 170011, 0]]) });
+    expect(acl.warnings).toEqual([]);
+    expect([acl.ownerOid, acl.versionNum, acl.isDefault]).toEqual(["4294967295", 170011, true]);
+    expect([...acl.held.keys()]).toEqual([...oids, "16390"]);
+    expect(acl.grantors.get("16384")).toEqual(["1234567897"]);
+    expect(acl.grantors.get("16390")).toEqual(["10"]);
+  });
+  it("never guesses at a grant it could not read as text, and says how many it left out", () => {
+    const acl = parseAcl({
+      acl: ok(ACL_COLS, [
+        ["10", false, "16385", "10", "SELECT", false, "170011", "0"],
+        ["10", false, masked("phone"), "10", "INSERT", false, "170011", "0"],
+        ["10", false, "16385", "10", masked("secret"), false, "170011", "0"],
+        ["10", false, "16385", "10", "UPDATE", masked("json"), "170011", "0"],
+        ["10", false, "16385", masked("id number"), "DELETE", false, "170011", "0"],
+        ["10", false, "16385", "10", "select; drop", false, "170011", "0"],
+        ["10", false, "readers", "10", "TRIGGER", false, "170011", "0"],
+        ["10", false, null, "10", "TRUNCATE", false, "170011", "0"],
+      ]),
+    });
+    expect([...acl.held]).toEqual([["16385", new Map([["SELECT", false]])]]);
+    expect(acl.warnings).toHaveLength(1);
+    expect(acl.warnings[0]).toMatch(/7 grants were left out/);
+    const one = parseAcl({ acl: ok(ACL_COLS, [["10", false, masked("email", "…@example.com"), "10", "SELECT", false, "170011", "0"]]) });
+    expect([one.found, one.held.size]).toEqual([true, 0]);
+    expect(one.warnings[0]).toMatch(/1 grant was left out/);
+  });
+  it("says so when the owner, the version or the default flag did not arrive as text", () => {
+    const row = (over: Record<number, Cell>): Cell[] => Object.assign(["10", false, "16385", "10", "SELECT", false, "170011", "0"] as Cell[], over);
+    const overs: Record<number, Cell>[] = [{ 0: masked("phone") }, { 0: "postgres" }, { 1: masked("json") }, { 6: masked("id number") }, { 6: "17.11" }, { 7: masked("card number", "•••• 1111") }];
+    for (const over of overs) {
+      const acl = parseAcl({ acl: ok(ACL_COLS, [row(over)]) });
+      expect(acl.warnings).toHaveLength(1);
+      expect(acl.warnings[0]).toMatch(/could not be read as text/);
+      // The grant itself was readable and is still shown.
+      expect(acl.held.get("16385")?.get("SELECT")).toBe(false);
+    }
+    const noOwner = parseAcl({ acl: ok(ACL_COLS, [row({ 0: masked("phone") })]) });
+    expect([noOwner.ownerOid, noOwner.grantors.size]).toEqual([null, 1]);
+    // Without a version MAINTAIN is not offered, rather than offered to a server that may not have it.
+    expect(privilegesFor("relation", parseAcl({ acl: ok(ACL_COLS, [row({ 6: masked("id number") })]) }).versionNum)).not.toContain("MAINTAIN");
   });
   it("offers MAINTAIN only from PostgreSQL 17", () => {
     expect(privilegesFor("relation", 160004)).not.toContain("MAINTAIN");
@@ -120,7 +169,7 @@ describe("the objects an object contains", () => {
       contained: ok(cols, [
         ["table", "sales", "orders", "", "10"],
         ["function", "sales", "total", "a integer", "10"],
-        ["table", "sales", { $masked: "email" } as unknown as Cell, "", "10"],
+        ["table", "sales", masked("email", "…@example.com"), "", "10"],
         ["nonsense", "sales", "x", "", "10"],
       ]),
     });
@@ -130,6 +179,85 @@ describe("the objects an object contains", () => {
     ]);
     expect(r.truncated).toBe(false);
     expect(r.warnings[0]).toMatch(/2 names were left out/);
+  });
+  it("leaves out every object any part of whose name was masked or cut, whichever part", () => {
+    const cols = ["obj_kind", "obj_schema", "obj_name", "obj_args", "owner_oid"];
+    const r = parseContained({
+      contained: ok(cols, [
+        ["view", "sales", "open_orders", "", "10"],
+        // The object's own name: an e-mail address, an IP address, a card number.
+        ["table", "sales", masked("email", "…@example.com"), "", "10"],
+        ["table", "sales", masked("ip address"), "", "10"],
+        ["sequence", "sales", masked("card number", "•••• 1111"), "", "10"],
+        // A per-user schema named after an e-mail role masks the schema of every row.
+        ["table", masked("email", "…@example.com"), "orders", "", "10"],
+        // An argument named like personal data, and an argument list too long to be sent whole.
+        ["function", "sales", "notify", masked("email", "in text"), "10"],
+        ["function", "sales", "wide", cut, "10"],
+        ["procedure", "sales", cut, "", "10"],
+        // Not names at all.
+        [masked("name"), "sales", "x", "", "10"],
+        ["table", "sales", 42, "", "10"],
+        ["table", "sales", true, "", "10"],
+        ["table", "sales", null, "", "10"],
+        ["table", "sales", "", "", "10"],
+        ["table", null, "orders", "", "10"],
+        ["table", "", "orders", "", "10"],
+        ["function", "sales", "f", null, "10"],
+        // The owner is only shown; an unreadable one does not hide the object.
+        ["function", "sales", "notify", "email text, phone text", masked("phone")],
+        ["schema", "", "reporting", "", "16384"],
+      ]),
+    });
+    expect(r.objects.map((c) => [objectLabel(c.object), c.ownerOid])).toEqual([
+      ["sales.open_orders", "10"],
+      ["sales.notify(email text, phone text)", null],
+      ["reporting", "16384"],
+    ]);
+    expect(r.warnings).toEqual(["15 names were left out because they could not be read as text."]);
+    // Every object that is listed can be written into a statement; nothing listed has an empty or stand-in name.
+    for (const c of r.objects) expect(() => objectSql(c.object)).not.toThrow();
+    expect(JSON.stringify(r.objects)).not.toMatch(/masked|truncated|undefined|\[object/);
+    const one = parseContained({ contained: ok(cols, [["table", "sales", masked("email"), "", "10"]]) });
+    expect([one.objects.length, one.warnings[0]]).toEqual([0, "1 name was left out because it could not be read as text."]);
+  });
+  it("counts unreadable names towards the cap, so a cut list is still flagged", () => {
+    const cols = ["obj_kind", "obj_schema", "obj_name", "obj_args", "owner_oid"];
+    const rows: Cell[][] = Array.from({ length: MAX_CONTAINED + 1 }, (_, i) => ["table", "s", i % 2 ? masked("email") : `t${i}`, "", "10"]);
+    const r = parseContained({ contained: ok(cols, rows) });
+    expect(r.truncated).toBe(true);
+    expect(r.warnings).toHaveLength(2);
+    expect(r.objects.every((c) => /^t\d+$/.test(c.object.name))).toBe(true);
+  });
+  it("cannot name an object by an empty or missing name, in a read or in a change", () => {
+    const bad: PgObject[] = [
+      { ...table, name: "" },
+      { ...table, name: "   " },
+      { ...table, schema: "" },
+      { ...schema, name: "" },
+      { ...fn, name: "" },
+      { ...fn, schema: " " },
+      { kind: "database", schema: "", name: "", args: null },
+      { ...table, name: "[object Object]".repeat(5) },
+      // What a marker would be if it were ever passed along as a name.
+      { ...table, name: masked("email") as unknown as string },
+      { ...table, schema: undefined as unknown as string },
+    ];
+    for (const o of bad) {
+      expect(() => objectSql(o), JSON.stringify(o)).toThrow();
+      expect(() => aclQuery(o), JSON.stringify(o)).toThrow();
+      expect(() => diffGrantee(o, role, held({}), held(o.kind === "function" ? { EXECUTE: false } : o.kind === "schema" ? { USAGE: false } : o.kind === "database" ? { CONNECT: false } : { SELECT: false })), JSON.stringify(o)).toThrow();
+      expect(() => bulkStatements({ action: "grant", grantees: [role], objects: [table, o], privileges: { relation: ["SELECT"], schema: ["USAGE"], routine: ["EXECUTE"], database: ["CONNECT"] }, withGrantOption: false, parent: null, defaultsInSchema: null }), JSON.stringify(o)).toThrow();
+    }
+    expect(() => containedQuery({ ...schema, name: "" })).toThrow(AccessSqlError);
+    expect(() => containedQuery({ ...table, kind: "partitionedTable", name: "" })).toThrow(AccessSqlError);
+    // A role is named by the text the roles read gave, or not at all.
+    expect(() => diffGrantee(table, { oid: "16385", name: "" }, held({}), held({ SELECT: false }))).toThrow(AccessSqlError);
+    expect(() => bulkStatements({ action: "revoke", grantees: [{ oid: "16385", name: " " }], objects: [table], privileges: { relation: ["SELECT"] }, withGrantOption: false, parent: null, defaultsInSchema: null })).toThrow(AccessSqlError);
+    expect(() => bulkStatements({ action: "grant", grantees: [role], objects: [table], privileges: { relation: ["SELECT"] }, withGrantOption: false, parent: null, defaultsInSchema: "" })).toThrow(AccessSqlError);
+  });
+  it("still lists the rest when the list is long", () => {
+    const cols = ["obj_kind", "obj_schema", "obj_name", "obj_args", "owner_oid"];
     const many = parseContained({ contained: ok(cols, Array.from({ length: MAX_CONTAINED + 1 }, (_, i) => ["table", "s", `t${i}`, "", "10"])) });
     expect([many.objects.length, many.truncated]).toEqual([MAX_CONTAINED, true]);
     expect(many.warnings[0]).toMatch(/Only the first 5,000/);

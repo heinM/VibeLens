@@ -15,6 +15,11 @@ use crate::sql::StatementClass;
 #[derive(Deserialize)]
 struct Engine {
     reads: Vec<String>,
+    /// PostgreSQL only: the reads of the Permissions tab (`pgObjectAccess.ts`). They are kept
+    /// apart from `reads` because they are not exempt from personal-data masking (see
+    /// `masking/catalog.rs` and `permissions_masking_test.rs`); here they are reads like any other.
+    #[serde(default, rename = "objectReads")]
+    object_reads: Vec<String>,
     writes: Vec<Write>,
 }
 
@@ -38,8 +43,8 @@ fn fixture() -> Fixture {
 #[test]
 fn postgres_statements() {
     let f = fixture().postgres;
-    assert!(!f.reads.is_empty() && !f.writes.is_empty());
-    for sql in &f.reads {
+    assert!(!f.reads.is_empty() && !f.object_reads.is_empty() && !f.writes.is_empty());
+    for sql in f.reads.iter().chain(&f.object_reads) {
         let c = crate::sql::classify(sql);
         assert_eq!(c.overall, StatementClass::ReadOnly, "{sql}");
         assert_eq!(crate::sql::split_statements(sql).len(), 1, "{sql}");
@@ -59,6 +64,10 @@ fn postgres_statements() {
 #[test]
 fn mysql_statements() {
     let f = fixture().mysql;
+    assert!(
+        f.object_reads.is_empty(),
+        "only PostgreSQL has a Permissions tab"
+    );
     assert!(!f.reads.is_empty() && !f.writes.is_empty());
     for sql in &f.reads {
         crate::mysql::check_read_only(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -83,6 +92,10 @@ fn mysql_statements() {
 #[test]
 fn redshift_statements() {
     let f = fixture().redshift;
+    assert!(
+        f.object_reads.is_empty(),
+        "only PostgreSQL has a Permissions tab"
+    );
     assert!(!f.reads.is_empty() && !f.writes.is_empty());
     for sql in &f.reads {
         assert_eq!(

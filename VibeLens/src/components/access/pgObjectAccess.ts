@@ -5,7 +5,12 @@
 //
 // The ACL reads return role oids, never role names. Names come from the roles read of pgAccess
 // (`pg_roles`), which Rust exempts from value masking (masking/catalog.rs); the reads here are
-// not exempt and do not need to be, so that allow-list stays as short as it was.
+// not exempt and do not need to be, so that allow-list stays as short as it was. Rust tests
+// (permissions_masking_test.rs) run their rows through masking: oids, privilege names, booleans,
+// the version number and ordinary names pass untouched. A schema, object or argument name that
+// itself looks like personal data arrives as a marker object instead of text; the parsers here
+// take only plain text, leave such a row out and say so.
+import type { Cell } from "../../ipc/types";
 import { AccessSqlError, checkName, errorOf, numberOrNull, quoteIdent, rowsOf, stmt, text, truthy, type ReadQuery, type ReadResults, type Stmt } from "./accessModel";
 
 export type PgObjectKind = "database" | "schema" | "table" | "partitionedTable" | "foreignTable" | "view" | "materializedView" | "sequence" | "function" | "procedure";
@@ -212,6 +217,15 @@ export interface ObjectAcl {
   warnings: string[];
 }
 
+/** A cell that holds something, but not as plain text, a number or a boolean: a masked or cut value (`{"$masked": …}`). */
+const unreadable = (c: Cell | undefined): boolean => typeof c === "object" && c !== null;
+
+/** A role oid as the reads return it (`0` to `4294967295`, as text), or "" for anything else. */
+const oidText = (c: Cell | undefined): string => {
+  const t = text(c);
+  return /^\d{1,10}$/.test(t) ? t : "";
+};
+
 export function parseAcl(res: ReadResults): ObjectAcl {
   const out: ObjectAcl = { found: false, ownerOid: null, isDefault: false, versionNum: null, columnAcls: 0, held: new Map(), grantors: new Map(), warnings: [] };
   const e = errorOf(res, "acl");
@@ -222,25 +236,39 @@ export function parseAcl(res: ReadResults): ObjectAcl {
   const rows = rowsOf(res, "acl");
   if (rows.length === 0) return out;
   out.found = true;
-  out.ownerOid = text(rows[0].owner_oid) || null;
+  out.ownerOid = oidText(rows[0].owner_oid) || null;
   out.isDefault = truthy(rows[0].acl_default);
   out.versionNum = numberOrNull(rows[0].version_num);
   out.columnAcls = numberOrNull(rows[0].column_acls) ?? 0;
+  // None of these is a name, so masking leaves them alone (the Rust tests hold that). Should one
+  // arrive as anything but text all the same, say so: an owner or a version silently missing
+  // would show the wrong chips and columns.
+  const first = rows[0];
+  if (out.ownerOid === null || out.versionNum === null || unreadable(first.acl_default) || unreadable(first.column_acls)) {
+    out.warnings.push("Part of what the server reported about this object (its owner, the server version or its default privileges) could not be read as text. What is shown may be incomplete.");
+  }
+  let skipped = 0;
   for (const r of rows) {
-    const grantee = text(r.grantee_oid);
-    const privilege = text(r.privilege);
     // An object whose access list is empty still gives one row, with no grantee.
-    if (!grantee || !privilege) continue;
+    if (r.grantee_oid === null && r.privilege === null) continue;
+    const grantee = oidText(r.grantee_oid);
+    const privilege = text(r.privilege);
+    // A grant is shown only when all of it was read; one that was not is never guessed at.
+    if (!grantee || !/^[A-Z]+$/.test(privilege) || unreadable(r.grantable) || unreadable(r.grantor_oid)) {
+      skipped++;
+      continue;
+    }
     let held = out.held.get(grantee);
     if (!held) out.held.set(grantee, (held = new Map()));
     // The same privilege can be granted by more than one role; it can be passed on if any of them allowed it.
     held.set(privilege, (held.get(privilege) ?? false) || truthy(r.grantable));
-    const grantor = text(r.grantor_oid);
+    const grantor = oidText(r.grantor_oid);
     if (grantor && grantor !== out.ownerOid) {
       const list = out.grantors.get(grantee) ?? [];
       if (!list.includes(grantor)) out.grantors.set(grantee, [...list, grantor]);
     }
   }
+  if (skipped) out.warnings.push(`${skipped} ${skipped === 1 ? "grant was" : "grants were"} left out because ${skipped === 1 ? "it" : "they"} could not be read as text. Use a SQL tab to see ${skipped === 1 ? "it" : "them"}.`);
   return out;
 }
 
@@ -301,7 +329,8 @@ export function parseContained(res: ReadResults): { objects: Contained[]; trunca
     const kind = text(r.obj_kind);
     const name = text(r.obj_name);
     // A name that did not arrive as text (masked as personal data, or cut) cannot be put into a statement.
-    if (!isPgObjectKind(kind) || !name || typeof r.obj_args !== "string" || typeof r.obj_schema !== "string") {
+    // Kind and name must be text themselves: a number or a boolean is not a name the server gave.
+    if (typeof r.obj_kind !== "string" || typeof r.obj_name !== "string" || !isPgObjectKind(kind) || !name || typeof r.obj_args !== "string" || typeof r.obj_schema !== "string" || (kind !== "schema" && !r.obj_schema)) {
       unreadable++;
       continue;
     }

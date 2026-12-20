@@ -69,9 +69,11 @@ function objectStatements() {
   return { reads, writes };
 }
 
+// The Permissions tab's reads are kept apart from the Roles tab's (`objectReads`): Rust exempts
+// `reads` from personal-data value masking and deliberately does not exempt these.
 function withObjects(e: ReturnType<typeof statements>) {
   const extra = objectStatements();
-  return { reads: [...e.reads, ...extra.reads], writes: [...e.writes, ...extra.writes] };
+  return { reads: e.reads, objectReads: extra.reads, writes: [...e.writes, ...extra.writes] };
 }
 
 const current = () => ({
