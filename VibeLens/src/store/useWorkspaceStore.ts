@@ -22,7 +22,7 @@ import {
   type PersistedWorkspace,
 } from "./workspacePersist";
 
-export type TabKind = "sql" | "valkey" | "table" | "erd" | "icetable" | "access";
+export type TabKind = "sql" | "valkey" | "table" | "erd" | "icetable" | "access" | "permissions";
 
 export interface WorkspaceTab {
   id: string;
@@ -38,8 +38,10 @@ export interface WorkspaceTab {
   /** Current editor selection (for agent context). */
   selectedText: string | null;
   /** "table": the table/view being browsed. "erd": `name` is unused; `schema` is the schema drawn.
-   *  "icetable": Iceberg table; `schema` is the namespace levels joined with "." (use `namespaceLevels`). */
-  objectRef: { schema: string; name: string } | null;
+   *  "icetable": Iceberg table; `schema` is the namespace levels joined with "." (use `namespaceLevels`).
+   *  "permissions": the PostgreSQL object whose privileges are shown; `kind` says what it is and
+   *  `signature` holds a routine's identity arguments (see `pgObjectAccess.PgObject`). */
+  objectRef: { schema: string; name: string; kind?: string; signature?: string | null } | null;
 }
 
 interface WorkspaceState {

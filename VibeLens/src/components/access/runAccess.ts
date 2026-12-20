@@ -8,6 +8,7 @@ import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import type { AccessDialect, ReadQuery, ReadResult, ReadResults } from "./accessModel";
 import { mysqlAccess } from "./mysqlAccess";
 import { pgAccess } from "./pgAccess";
+import { isPgObjectKind, objectLabel, type PgObject } from "./pgObjectAccess";
 import { redshiftAccess } from "./redshiftAccess";
 
 export const ACCESS_ENGINES: readonly EngineKind[] = ["postgres", "mysql", "redshift"];
@@ -102,4 +103,25 @@ export function openAccessTab(profileId: string, database: string | null): strin
     return existing.id;
   }
   return ws.openTab({ kind: "access", title: "Roles & access", profileId, database });
+}
+
+/** Opens (or focuses) the Permissions tab of one PostgreSQL object. A database's tab runs in that database. */
+export function openPermissionsTab(profileId: string, database: string | null, o: PgObject): string {
+  const ws = useWorkspaceStore.getState();
+  const db = o.kind === "database" ? o.name : database;
+  const existing = ws.tabs.find((t) => {
+    const r = t.objectRef;
+    return t.kind === "permissions" && t.profileId === profileId && t.database === db && !!r && r.kind === o.kind && r.schema === o.schema && r.name === o.name && (r.signature ?? null) === o.args;
+  });
+  if (existing) {
+    ws.setActive(existing.id);
+    return existing.id;
+  }
+  return ws.openTab({ kind: "permissions", title: `Permissions: ${objectLabel(o)}`, profileId, database: db, objectRef: { schema: o.schema, name: o.name, kind: o.kind, signature: o.args } });
+}
+
+/** The object a Permissions tab is about, or null when the tab does not say (a damaged restore). */
+export function permissionsObject(ref: { schema: string; name: string; kind?: string; signature?: string | null } | null): PgObject | null {
+  if (!ref || !isPgObjectKind(ref.kind) || !ref.name) return null;
+  return { kind: ref.kind, schema: ref.schema, name: ref.name, args: ref.kind === "function" || ref.kind === "procedure" ? (ref.signature ?? "") : null };
 }

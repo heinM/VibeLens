@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactElement } from "react";
 import { useQueries, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { AlertCircle, Copy, Database, Eye, FilePlus2, FileCode2, Folder, KeyRound, Layers, ListOrdered, Link2, Loader2, Network, RefreshCw, SquareFunction, Table2, Columns3, Code2 } from "lucide-react";
+import { AlertCircle, ShieldCheck, Copy, Database, Eye, FilePlus2, FileCode2, Folder, KeyRound, Layers, ListOrdered, Link2, Loader2, Network, RefreshCw, SquareFunction, Table2, Columns3, Code2 } from "lucide-react";
 import { asError } from "../../ipc/commands";
 import type { ConnectionProfile, ObjectKind, SchemaObject } from "../../ipc/types";
 import { useUIStore } from "../../store/useUIStore";
@@ -15,6 +15,7 @@ import { useMenu, type MenuEntry } from "../ui/Menu";
 import { copyToClipboard } from "../ui/clipboard";
 import { cn } from "../../lib/cn";
 import { openErdTab, openTableTab } from "../table/openTableTab";
+import { openPermissionsTab } from "../access/runAccess";
 import { generateInsert, generateSelect, generateUpdate } from "./sqlTemplates";
 import { TREE_ROW_H, TreeRow } from "./TreeRow";
 import {
@@ -224,6 +225,9 @@ export function PgTree({ profile, showSystem }: { profile: ConnectionProfile; sh
       }
       items.push({ label: "Copy name", icon: <Copy className="size-3.5" />, onSelect: () => void copyToClipboard(o.name) });
       items.push({ label: "Copy qualified name", icon: <Copy className="size-3.5" />, onSelect: () => void copyToClipboard(qualified) });
+      // A routine's signature is "(identity arguments)"; the permissions model keeps the arguments alone.
+      const args = o.kind === "function" || o.kind === "procedure" ? (o.signature ?? "()").replace(/^\(|\)$/g, "") : null;
+      items.push({ label: "Permissions…", icon: <ShieldCheck className="size-3.5" />, onSelect: () => openPermissionsTab(pid, db, { kind: o.kind, schema: o.schema, name: o.name, args }) });
       if (isRelation(o.kind)) {
         items.push("separator");
         items.push({ label: `Open ER diagram of ${o.schema}`, icon: <Network className="size-3.5" />, onSelect: () => openErdTab(pid, db, o.schema) });
@@ -236,6 +240,7 @@ export function PgTree({ profile, showSystem }: { profile: ConnectionProfile; sh
       const schema = row.schema;
       const db = row.db;
       items.push({ label: "Open ER diagram", icon: <Network className="size-3.5" />, onSelect: () => openErdTab(pid, db, schema) });
+      items.push({ label: "Permissions…", icon: <ShieldCheck className="size-3.5" />, onSelect: () => openPermissionsTab(pid, db, { kind: "schema", schema: "", name: schema, args: null }) });
       items.push({ label: "Refresh", icon: <RefreshCw className="size-3.5" />, onSelect: () => refresh(row) });
       items.push("separator");
       items.push({ label: row.expanded ? "Collapse" : "Expand", onSelect: () => toggle(row) });
@@ -244,6 +249,10 @@ export function PgTree({ profile, showSystem }: { profile: ConnectionProfile; sh
       items.push({ label: row.expanded ? "Collapse" : "Expand", onSelect: () => toggle(row) });
       items.push({ label: "New SQL tab here", icon: <FilePlus2 className="size-3.5" />, onSelect: () => newSqlTab({ profileId: pid, database: row.db ?? null }) });
       if (row.kind !== "group") items.push({ label: "Refresh", icon: <RefreshCw className="size-3.5" />, onSelect: () => refresh(row) });
+      if (row.kind === "db" && row.db) {
+        const name = row.db;
+        items.push({ label: "Permissions…", icon: <ShieldCheck className="size-3.5" />, onSelect: () => openPermissionsTab(pid, name, { kind: "database", schema: "", name, args: null }) });
+      }
     }
     return items;
   };

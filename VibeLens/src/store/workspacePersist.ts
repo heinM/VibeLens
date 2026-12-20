@@ -20,7 +20,7 @@ export const WORKSPACE_PERSIST_VERSION = 1;
 export const MAX_PERSISTED_TEXT_BYTES = 1024 * 1024;
 export const MAX_PERSISTED_TABS = 200;
 const MAX_FIELD_CHARS = 4096;
-const KINDS: readonly TabKind[] = ["sql", "valkey", "table", "erd", "icetable", "access"];
+const KINDS: readonly TabKind[] = ["sql", "valkey", "table", "erd", "icetable", "access", "permissions"];
 
 export interface PersistedTab {
   id: string;
@@ -32,7 +32,7 @@ export interface PersistedTab {
   path: string | null;
   contents: string;
   dirty: boolean;
-  objectRef: { schema: string; name: string } | null;
+  objectRef: { schema: string; name: string; kind?: string; signature?: string | null } | null;
 }
 
 export interface PersistedWorkspace {
@@ -87,6 +87,11 @@ function sanitizeTab(raw: unknown): PersistedTab | null {
   if (objectRef !== undefined && objectRef !== null) {
     if (!isObj(objectRef) || !str(objectRef.schema) || !str(objectRef.name)) return null;
     ref = { schema: objectRef.schema, name: objectRef.name };
+    // "permissions" tabs: what kind of object it is, and a routine's identity arguments.
+    if (objectRef.kind !== undefined) {
+      if (!str(objectRef.kind) || !strOrNull(objectRef.signature ?? null)) return null;
+      ref = { ...ref, kind: objectRef.kind, signature: (objectRef.signature as string | null | undefined) ?? null };
+    }
   }
   // Text over the cap is never trusted, even if something else wrote it: back to "no text".
   const tooBig = utf8Exceeds(contents, MAX_PERSISTED_TEXT_BYTES);

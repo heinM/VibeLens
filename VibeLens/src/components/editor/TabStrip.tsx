@@ -17,9 +17,9 @@ export function tabLabel(t: WorkspaceTab): string {
   return t.title;
 }
 
-const KIND_NOUN: Record<WorkspaceTab["kind"], string> = { sql: "Worksheet", valkey: "Valkey console", table: "Table", erd: "Diagram", icetable: "Iceberg table", access: "Roles & access" };
+const KIND_NOUN: Record<WorkspaceTab["kind"], string> = { sql: "Worksheet", valkey: "Valkey console", table: "Table", erd: "Diagram", icetable: "Iceberg table", access: "Roles & access", permissions: "Permissions" };
 
-const tabIcon = (kind: WorkspaceTab["kind"]) => (kind === "sql" ? FileCode2 : kind === "table" || kind === "icetable" ? Table2 : kind === "erd" ? Network : kind === "access" ? ShieldCheck : SquareTerminal);
+const tabIcon = (kind: WorkspaceTab["kind"]) => (kind === "sql" ? FileCode2 : kind === "table" || kind === "icetable" ? Table2 : kind === "erd" ? Network : kind === "access" || kind === "permissions" ? ShieldCheck : SquareTerminal);
 
 export function TabStrip() {
   const tabs = useWorkspaceStore((s) => s.tabs);
