@@ -273,6 +273,54 @@ async fn a_failed_import_leaves_nothing_behind() {
     sql(&h, &format!("DROP TABLE {table}")).await;
 }
 
+/// An import holds a session for as long as the file takes, so it is counted with the tabs'
+/// queries: when a tab keeps the only session for its open transaction, the import is refused
+/// at once with the reason instead of waiting in the pool's queue.
+#[tokio::test]
+async fn an_import_is_refused_at_once_while_tabs_use_every_session() {
+    use vibelens_core::pg::PgTab;
+    let Some(h) = handle().await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "two.csv", b"id\n1\n2\n");
+    let table = "imp_capped";
+    sql(&h, &format!("DROP TABLE IF EXISTS {table}")).await;
+    let plan = new_table(table, &[("id", "bigint")]);
+
+    // A manual-commit tab runs a statement: its transaction stays open on the one session.
+    let tab = PgTab {
+        key: "t".into(),
+        manual: true,
+        expect_open: false,
+        alongside: false,
+    };
+    let (tx, mut rx) = mpsc::channel(64);
+    let unsent = h
+        .execute_stream_unsent(
+            "q".into(),
+            "SELECT 1",
+            &ExecOptions::default(),
+            &CancellationToken::new(),
+            &tx,
+            true,
+            Some(&tab),
+        )
+        .await;
+    assert!(unsent.is_none(), "{unsent:?}");
+    drop(tx);
+    while rx.recv().await.is_some() {}
+    assert_eq!(h.kept_sessions(), 1);
+
+    let started = std::time::Instant::now();
+    let e = import(&h, &path, &plan, false).await.unwrap_err();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(e.to_string().contains("1 of its 1 sessions"), "{e}");
+
+    // The transaction ended, the session went back (reset), and the import runs on it.
+    h.tab_end("t", false).await.expect("rollback");
+    assert_eq!(import(&h, &path, &plan, false).await.unwrap(), 2);
+    sql(&h, &format!("DROP TABLE {table}")).await;
+}
+
 #[tokio::test]
 async fn a_read_only_import_is_refused_before_anything_runs() {
     let Some(h) = handle().await else { return };

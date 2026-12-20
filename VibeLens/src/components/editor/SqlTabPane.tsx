@@ -16,6 +16,8 @@ import { cn } from "../../lib/cn";
 import { ResultsPanel } from "../grid/ResultsPanel";
 import { useTabTransaction } from "../../hooks/useTabTransaction";
 import { TxBanner, TxControls } from "./TxControls";
+import { SideRunPane, SideRunStrip } from "./SideRuns";
+import { addSideRun, alongsideBlocked, removeSideRun, shownAfterClose, type SideRun } from "../../lib/sideRuns";
 import { MOD } from "../ui/platform";
 import { layoutStorage, panelStyle } from "../layout/storage";
 import { consumeAutoRun, consumeAutoRunReadOnly } from "./autoRun";
@@ -183,6 +185,40 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
     [execute, track, dialect, canExplain, isMysql],
   );
 
+  // Runs started alongside the main one (PostgreSQL, auto-commit): each has its own session and result.
+  const [sideRuns, setSideRuns] = useState<SideRun[]>([]);
+  const [shownRun, setShownRun] = useState<number | null>(null);
+  const [sideRunning, setSideRunning] = useState<Record<number, boolean>>({});
+  const sideSeq = useRef(0);
+  const sideCancels = useRef(new Map<number, () => void>());
+  const onSideRunning = useCallback((id: number, on: boolean) => setSideRunning((m) => (m[id] === on ? m : { ...m, [id]: on })), []);
+  const setSideCancel = useCallback((id: number, cancel: (() => void) | null) => {
+    if (cancel) sideCancels.current.set(id, cancel);
+    else sideCancels.current.delete(id);
+  }, []);
+  const alongsideWhyNot = alongsideBlocked({ engine: profile?.engine, mode: txn.mode, tx: txn.tx, open: sideRuns.length });
+  // A deliberate, separate action: a repeated Run or Cmd+Enter still never starts a second query.
+  const runAlongside = useCallback(() => {
+    if (alongsideWhyNot) return void setNotice({ tone: "info", text: alongsideWhyNot });
+    const ed = editorRef.current;
+    const r = ed ? runnableAtCursor(ed, dialect) : null;
+    if (!r) return void setLocalError({ code: "empty", message: "There is nothing to run at the cursor." });
+    const id = ++sideSeq.current;
+    setSideRuns((runs) => addSideRun(runs, id, r.sql, readOnly));
+    setShownRun(id);
+  }, [alongsideWhyNot, dialect, readOnly]);
+  const closeSideRun = useCallback((id: number) => {
+    setSideRuns((runs) => removeSideRun(runs, id));
+    setShownRun((s) => shownAfterClose(s, id));
+    setSideRunning(({ [id]: _gone, ...rest }) => rest);
+  }, []);
+  // The tab now points somewhere else: results of the old connection's side runs go with it.
+  useEffect(() => {
+    setSideRuns([]);
+    setShownRun(null);
+    setSideRunning({});
+  }, [tab.profileId, tab.database]);
+
   const runScript = useCallback(
     (readOnlyOnce = false) => {
       const sql = editorRef.current?.getModel()?.getValue() ?? tab.contents;
@@ -339,9 +375,23 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
         <TargetPicker tab={tab} />
         <div className="mx-1 h-5 w-px bg-border" aria-hidden />
         {running ? (
-          <Button size="sm" variant="danger" onClick={runner.cancel} aria-label="Cancel running query">
-            <Square className="size-3 fill-current" /> Cancel
-          </Button>
+          <>
+            <Button size="sm" variant="danger" onClick={runner.cancel} aria-label="Cancel running query">
+              <Square className="size-3 fill-current" /> Cancel
+            </Button>
+            {profile?.engine === "postgres" && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={runAlongside}
+                title={alongsideWhyNot ?? "Run the statement at the cursor now, alongside the query that is still running. It gets its own session and its own result."}
+                aria-label="Run alongside the running query"
+                className={alongsideWhyNot ? "opacity-60" : undefined}
+              >
+                <Play className="size-3" /> <span className="hidden @[900px]:inline">Run alongside</span>
+              </Button>
+            )}
+          </>
         ) : (
           <div className="inline-flex shrink-0">
             <button
@@ -499,8 +549,36 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
           </Panel>
           <Separator className="vg-sep" />
           <Panel style={panelStyle} id="results" minSize={80} defaultSize="55%">
-            <div className="h-full bg-bg">
-              <ResultsPanel runner={runner} localError={localError} context={{ sql: ranSql, active, profileId: tab.profileId, database, name: profile?.name, textPlan: ranTextPlan, dialect }} />
+            <div className="flex h-full flex-col bg-bg">
+              {sideRuns.length > 0 && (
+                <SideRunStrip
+                  runs={sideRuns}
+                  shown={shownRun}
+                  running={sideRunning}
+                  mainRunning={running}
+                  onShow={setShownRun}
+                  onCancel={(id) => sideCancels.current.get(id)?.()}
+                  onClose={closeSideRun}
+                />
+              )}
+              <div className={cn("min-h-0 flex-1", shownRun !== null && "hidden")}>
+                <ResultsPanel runner={runner} localError={localError} context={{ sql: ranSql, active: active && shownRun === null, profileId: tab.profileId, database, name: profile?.name, textPlan: ranTextPlan, dialect }} />
+              </div>
+              {profile &&
+                sideRuns.map((r) => (
+                  <div key={r.id} className={cn("min-h-0 flex-1", shownRun !== r.id && "hidden")}>
+                    <SideRunPane
+                      run={r}
+                      visible={shownRun === r.id}
+                      tabId={tab.id}
+                      profile={profile}
+                      database={tab.database}
+                      context={{ sql: r.sql, active, profileId: tab.profileId, database, name: profile.name, textPlan: false, dialect }}
+                      onRunning={onSideRunning}
+                      cancelRef={setSideCancel}
+                    />
+                  </div>
+                ))}
             </div>
           </Panel>
         </Group>

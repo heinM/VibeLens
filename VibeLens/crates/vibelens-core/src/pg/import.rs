@@ -26,7 +26,7 @@ use tokio_postgres::Client;
 use tokio_util::sync::CancellationToken;
 
 use super::PgHandle;
-use super::error::{map_pg_error, map_pool_error};
+use super::error::map_pg_error;
 use super::exec::PooledConn;
 use crate::error::{CoreError, ErrorPayload, Result};
 use crate::model::Environment;
@@ -361,10 +361,13 @@ impl PgHandle {
         }
         let sql = import_sql(plan)?;
         let _guard = self.activity();
+        // Counted with the tabs' queries (see `tab_slot`): refused at once, with the reason,
+        // when they already use every session but the one kept for browsing.
+        let _slot = self.tab_slot()?;
         let obj = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-            r = self.pool.get() => r.map_err(map_pool_error)?,
+            r = self.checkout() => r?,
         };
         let conn = PooledConn::new(obj, Arc::clone(&self.shared));
         let outcome = {

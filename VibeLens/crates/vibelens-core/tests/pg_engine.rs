@@ -3320,6 +3320,7 @@ fn tab(key: &str, manual: bool, expect_open: bool) -> PgTab {
         key: key.into(),
         manual,
         expect_open,
+        alongside: false,
     }
 }
 
@@ -3988,4 +3989,197 @@ fn committing_a_tabs_transaction_is_a_write_for_the_production_guard() {
     // An auto-commit tab without a transaction: unchanged behaviour.
     let script = "BEGIN; UPDATE t SET n = 1; COMMIT";
     assert!(commit_guard_reason(script, &tab("a", false, false), false).is_none());
+}
+
+// ---- concurrent queries on one connection -----------------------------------------------------
+
+struct Running {
+    cancel: CancellationToken,
+    rx: mpsc::Receiver<QueryEvent>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    /// Every remaining event; the last one is the terminal event.
+    async fn finish(mut self) -> Vec<QueryEvent> {
+        let mut evs = Vec::new();
+        while let Some(e) = self.rx.recv().await {
+            evs.push(e);
+        }
+        self.task.await.expect("join");
+        evs
+    }
+}
+
+/// Starts a tab run and returns once the engine has announced it.
+async fn start_as(h: &Arc<PgHandle>, t: PgTab, sql: &str) -> Running {
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    let task = {
+        let (h, cancel, sql) = (h.clone(), cancel.clone(), sql.to_string());
+        tokio::spawn(async move {
+            let unsent = h
+                .execute_stream_unsent(
+                    "q".into(),
+                    &sql,
+                    &ExecOptions::default(),
+                    &cancel,
+                    &tx,
+                    true,
+                    Some(&t),
+                )
+                .await;
+            assert!(unsent.is_none(), "{unsent:?}");
+        })
+    };
+    assert!(matches!(rx.recv().await, Some(QueryEvent::Started { .. })));
+    Running { cancel, rx, task }
+}
+
+fn alongside(key: &str) -> PgTab {
+    PgTab {
+        alongside: true,
+        ..tab(key, false, false)
+    }
+}
+
+#[tokio::test]
+async fn long_queries_run_side_by_side_and_never_block_other_tabs_or_catalog_reads() {
+    let d = require_pg!();
+    let h = connect(&d).await; // a pool of 4: three sessions for tabs, one kept free
+    assert_eq!(h.tab_session_limit(), 3);
+    let slow = "SELECT pg_backend_pid(), pg_sleep(1.5)";
+    let t0 = Instant::now();
+    let a = start_as(&h, tab("a", false, false), slow).await;
+    let b = start_as(&h, tab("b", false, false), slow).await;
+    // A second run in tab "a" while its first is still going: its own session, its own result.
+    let a2 = start_as(&h, alongside("a"), slow).await;
+
+    // The sidebar is not behind any of them.
+    let t1 = Instant::now();
+    h.list_schemas().await.expect("catalog read");
+    assert!(
+        t1.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t1.elapsed()
+    );
+
+    // A fourth query would take the session kept for browsing: refused at once, with the reason.
+    let t1 = Instant::now();
+    let evs = run_as(
+        &h,
+        &tab("c", false, false),
+        "SELECT 1",
+        ExecOptions::default(),
+    )
+    .await;
+    let (_, err) = failed(&evs);
+    assert!(
+        t1.elapsed() < Duration::from_millis(200),
+        "{:?}",
+        t1.elapsed()
+    );
+    assert!(
+        err.message.contains("already using 3 of its 4 sessions")
+            && err.message.contains("pool size"),
+        "{err:?}"
+    );
+    // Without a tab (table previews, the agent) a run waits in the pool as before.
+    assert_finished(&run(&h, "SELECT 1", ExecOptions::default()).await);
+
+    let mut pids = Vec::new();
+    for r in [a, b, a2] {
+        let evs = r.finish().await;
+        assert_finished(&evs);
+        pids.push(first_cell(&evs));
+    }
+    // Overlapping, not one after the other (3 x 1.5 s in sequence would be 4.5 s).
+    assert!(
+        t0.elapsed() < Duration::from_millis(2800),
+        "{:?}",
+        t0.elapsed()
+    );
+    pids.sort_by_key(|p| p.as_i64());
+    pids.dedup();
+    assert_eq!(pids.len(), 3, "three sessions");
+    // The slots are free again.
+    assert_finished(
+        &run_as(
+            &h,
+            &tab("c", false, false),
+            "SELECT 1",
+            ExecOptions::default(),
+        )
+        .await,
+    );
+}
+
+#[tokio::test]
+async fn each_running_query_is_cancelled_on_its_own() {
+    let d = require_pg!();
+    let h = connect(&d).await;
+    let a = start_as(
+        &h,
+        tab("a", false, false),
+        "SELECT /* side a */ pg_sleep(30)",
+    )
+    .await;
+    let a2 = start_as(&h, alongside("a"), "SELECT /* side a2 */ pg_sleep(3), 42").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.cancel.cancel();
+    let evs = a.finish().await;
+    assert_eq!(failed(&evs).1.code, "cancelled");
+    // The other one is untouched and completes with its result.
+    let evs = a2.finish().await;
+    assert_finished(&evs);
+    assert!(evs.iter().any(|e| matches!(e, QueryEvent::Rows { .. })));
+}
+
+#[tokio::test]
+async fn kept_transactions_count_towards_the_limit_and_a_side_run_never_keeps_one() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let mut p = params(&d, TlsMode::Require);
+    p.options.max_pool_size = 3;
+    let h = connect_with(&d, p).await;
+    assert_eq!(h.tab_session_limit(), 2);
+    let o = ExecOptions::default;
+
+    run_as(
+        &h,
+        &tab("a", true, false),
+        &fx.q("INSERT INTO $S.t VALUES (1)"),
+        o(),
+    )
+    .await;
+    assert_eq!(h.kept_sessions(), 1);
+    let b = start_as(&h, tab("b", false, false), "SELECT pg_sleep(1)").await;
+    let evs = run_as(&h, &tab("c", false, false), "SELECT 1", o()).await;
+    let (_, err) = failed(&evs);
+    assert!(
+        err.message.contains("2 of its 3 sessions")
+            && err
+                .message
+                .contains("1 of them kept by a tab with an open transaction"),
+        "{err:?}"
+    );
+    // The tab that holds the transaction still runs on its own session.
+    assert_finished(&run_as(&h, &tab("a", true, true), "SELECT 1", o()).await);
+    assert_finished(&b.finish().await);
+    h.tab_end("a", false).await.expect("rollback");
+
+    // A side run is not part of any transaction: one it leaves open is rolled back and reported.
+    let evs = run_as(
+        &h,
+        &alongside("a"),
+        &fx.q("BEGIN; INSERT INTO $S.t VALUES (2)"),
+        o(),
+    )
+    .await;
+    assert!(failed(&evs).1.message.contains("never ended it"));
+    assert_eq!(h.kept_sessions(), 0);
+    assert_eq!(count(&d, &fx.q("$S.t")).await, 0);
+
+    // A pool of one has no session to spare: one tab query at a time.
+    assert_eq!(connect_single(&d).await.tab_session_limit(), 1);
 }

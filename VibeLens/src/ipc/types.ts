@@ -407,6 +407,8 @@ export interface PgTabArgs {
   key: string;
   manual: boolean;
   expectOpen: boolean;
+  /** A run started next to the tab's main one: its own session, never kept for a transaction. */
+  alongside?: boolean;
 }
 
 export type QueryEvent =

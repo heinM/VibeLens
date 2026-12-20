@@ -87,6 +87,8 @@ pub struct TabArgs {
     key: String,
     manual: bool,
     expect_open: bool,
+    #[serde(default)]
+    alongside: bool,
 }
 
 impl From<TabArgs> for PgTab {
@@ -95,6 +97,7 @@ impl From<TabArgs> for PgTab {
             key: t.key,
             manual: t.manual,
             expect_open: t.expect_open,
+            alongside: t.alongside,
         }
     }
 }

@@ -1152,6 +1152,7 @@ async fn pg_tab_stream(
         key: "tab-1".into(),
         manual: true,
         expect_open,
+        alongside: false,
     });
     let run = mgr.pg_execute_stream(run, tokio_util::sync::CancellationToken::new(), tx);
     let collect = async {

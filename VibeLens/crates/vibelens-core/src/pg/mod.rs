@@ -114,6 +114,8 @@ pub struct PgHandle {
     active: AtomicUsize,
     /// Sessions kept by SQL tabs while they have a transaction open (see [`session`]).
     tabs: std::sync::Mutex<session::TabSessions>,
+    /// Tab runs in flight on a session of their own (not on a kept one).
+    tab_running: AtomicUsize,
     /// For background work that must outlive the call that started it (a cancel on a kept
     /// session).
     me: std::sync::Weak<PgHandle>,
@@ -168,6 +170,7 @@ impl PgHandle {
             last_used_ms: AtomicU64::new(0),
             active: AtomicUsize::new(0),
             tabs: std::sync::Mutex::new(session::TabSessions::default()),
+            tab_running: AtomicUsize::new(0),
             me: me.clone(),
         });
         handle.touch();

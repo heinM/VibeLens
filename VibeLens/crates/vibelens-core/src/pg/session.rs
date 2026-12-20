@@ -51,6 +51,10 @@ pub struct PgTab {
     /// The tab believes it has a transaction open. If no such session exists (it was lost, or
     /// the whole connection was replaced), the run is refused instead of starting afresh.
     pub expect_open: bool,
+    /// A run started next to the tab's main one while that is still going. It gets a session
+    /// of its own, which is never kept: such a run is not part of the tab's transaction, and a
+    /// transaction it leaves open is rolled back, as for a run without a tab.
+    pub alongside: bool,
 }
 
 pub(super) const LOST: &str = "The connection was lost while this tab had an open transaction. The transaction is gone and nothing in it was committed. Run the statements again to redo the work.";
@@ -69,6 +73,15 @@ const LOST_TX: TabTx = TabTx {
     since_ms: None,
     busy: false,
 };
+
+/// Holds one of the handle's slots for tab runs (see [`PgHandle::tab_slot`]).
+pub(super) struct TabSlot<'a>(&'a PgHandle);
+
+impl Drop for TabSlot<'_> {
+    fn drop(&mut self) {
+        self.0.tab_running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct Pin {
     /// `None` inside while a run, a cancel or a commit has the session out.
@@ -195,6 +208,39 @@ impl PgHandle {
         !self.shared.no_transactions()
     }
 
+    /// How many sessions tabs may use at once on this connection: all of the pool but one,
+    /// which stays free for the sidebar's catalog reads (a pool of one has nothing to spare).
+    pub fn tab_session_limit(&self) -> usize {
+        let pool = self.shared.params.options.max_pool_size.max(1);
+        pool.saturating_sub(1).max(1)
+    }
+
+    /// Claims a session for a tab run, or says why not. Sessions in use by tabs are the runs
+    /// in flight plus the sessions kept for open transactions. A file import claims one too:
+    /// it holds a session for as long as the file takes, and without a claim it would wait in
+    /// the pool's queue behind sessions that tabs keep, or take the one left for browsing. Refusing at once is the point:
+    /// the alternative is the run waiting in the pool's queue with no word to the user, and
+    /// the sidebar waiting behind it.
+    pub(super) fn tab_slot(&self) -> std::result::Result<TabSlot<'_>, CoreError> {
+        let limit = self.tab_session_limit();
+        let running = self.tab_running.fetch_add(1, Ordering::SeqCst);
+        let slot = TabSlot(self);
+        let kept = self.kept_sessions();
+        if running + kept >= limit {
+            let pool = self.shared.params.options.max_pool_size.max(1);
+            let held = match kept {
+                0 => String::new(),
+                1 => ", 1 of them kept by a tab with an open transaction".into(),
+                n => format!(", {n} of them kept by tabs with open transactions"),
+            };
+            return Err(CoreError::Invalid(format!(
+                "This connection is already using {} of its {pool} sessions for queries{held}, and one stays free for browsing. Wait for a query to finish, cancel one, or raise the pool size in the connection's settings.",
+                running + kept
+            )));
+        }
+        Ok(slot)
+    }
+
     /// Forgets `key`'s pin if it is still `pin`.
     fn unpin(&self, key: &str, pin: &Arc<Pin>) {
         let mut tabs = self.tabs();
@@ -246,6 +292,13 @@ impl PgHandle {
         tx: &mpsc::Sender<QueryEvent>,
         tab: &PgTab,
     ) -> End {
+        if tab.alongside {
+            let _slot = match self.tab_slot() {
+                Ok(s) => s,
+                Err(e) => return failed(None, e),
+            };
+            return self.run(statements, opts, cancel, tx).await;
+        }
         let (was_lost, existing) = {
             let mut tabs = self.tabs();
             (tabs.lost.remove(&tab.key), tabs.pins.get(&tab.key).cloned())
@@ -269,17 +322,28 @@ impl PgHandle {
             if tab.manual && !opts.read_only {
                 return failed(None, CoreError::Invalid(MANUAL_UNAVAILABLE.into()));
             }
+            let _slot = match self.tab_slot() {
+                Ok(s) => s,
+                Err(e) => return failed(None, e),
+            };
             let end = self.run(statements, opts, cancel, tx).await;
             tell(tx, TabTx::default()).await;
             return end;
         }
         let _guard = self.activity();
         match existing {
+            // Its session is already counted as kept.
             Some(pin) => {
                 self.run_pinned(pin, statements, opts, cancel, tx, tab)
                     .await
             }
-            None => self.run_fresh(statements, opts, cancel, tx, tab).await,
+            None => {
+                let _slot = match self.tab_slot() {
+                    Ok(s) => s,
+                    Err(e) => return failed(None, e),
+                };
+                self.run_fresh(statements, opts, cancel, tx, tab).await
+            }
         }
     }
 
