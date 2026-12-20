@@ -716,4 +716,21 @@ export interface AppInfo {
   workspaceDir: string;
   /** `touchId`: an encrypted file on a Mac, unlocked with Touch ID once per launch. */
   vaultBackend: "keychain" | "touchId" | "memory";
+  /** Whether this build can write Parquet files; the export menu hides the option when it cannot. */
+  parquetExport?: boolean;
+}
+
+/** One column of a Parquet export, as it was written. */
+export interface ParquetExportedColumn {
+  name: string;
+  /** The Arrow type as Arrow prints it: `Int64`, `Decimal128(12, 2)`, `Utf8`. */
+  arrowType: string;
+  /** The column's own type could not hold every value, so the whole column was written as text. */
+  asText: boolean;
+}
+
+export interface ParquetExported {
+  path: string;
+  rows: number;
+  columns: ParquetExportedColumn[];
 }

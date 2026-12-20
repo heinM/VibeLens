@@ -7,6 +7,7 @@ import type { InsertTarget } from "./exportFormats";
 import { defuseFormula, toJson, toMarkdownTable, toSqlInserts } from "./exportFormats";
 import { copyText, countMasked, countTruncated, formatCount, formatDelimited, withMaskedNote, withTruncatedNote, type CellRange } from "./cellFormat";
 import { ExportDialog, type ExportFormat } from "./ExportDialog";
+import { useAppInfo } from "../../hooks/useAppInfo";
 
 export interface CopyExportArgs {
   columns: ColumnMeta[];
@@ -32,6 +33,8 @@ export function useCopyExport(args: CopyExportArgs): { buildEntries: () => MenuE
   const ref = useRef(args);
   ref.current = args;
   const [format, setFormat] = useState<ExportFormat | null>(null);
+  // Parquet is written by Rust and only when the build has Arrow: without it the entry is left out.
+  const parquet = useAppInfo().data?.parquetExport === true;
 
   const copy = useCallback(async (text: string, label: string) => {
     if (await copyToClipboard(text)) ref.current.notify(label);
@@ -100,8 +103,9 @@ export function useCopyExport(args: CopyExportArgs): { buildEntries: () => MenuE
       { label: "Export CSV…", hint: "RFC 4180", disabled: columns.length === 0, onSelect: () => setFormat("csv") },
       { label: "Export JSON…", disabled: columns.length === 0, onSelect: () => setFormat("json") },
       { label: "Export as SQL INSERTs…", disabled: columns.length === 0, onSelect: () => setFormat("sql") },
+      ...(parquet ? [{ label: "Export Parquet…", hint: "typed columns", disabled: columns.length === 0, onSelect: () => setFormat("parquet") }] : []),
     ];
-  }, [copy]);
+  }, [copy, parquet]);
 
   const dialog = (
     <ExportDialog

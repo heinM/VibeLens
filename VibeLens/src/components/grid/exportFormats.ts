@@ -142,6 +142,21 @@ export function toMarkdownTable(columns: Cols, rows: Rows): string {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Parquet (encoded in Rust; this is only the wording of what happened)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Added to the "Exported …" message when columns could not keep their type and were written as text
+ * (a masked or oversized value, NaN in a numeric, …). Empty when every column kept its type.
+ */
+export function parquetTextNote(columns: readonly { name: string; asText: boolean }[]): string {
+  const names = columns.filter((c) => c.asText).map((c) => c.name);
+  if (names.length === 0) return "";
+  const shown = names.slice(0, 3).join(", ") + (names.length > 3 ? ` and ${names.length - 3} more` : "");
+  return `. ${names.length === 1 ? "1 column was" : `${names.length} columns were`} written as text: ${shown}`;
+}
+
+// ---------------------------------------------------------------------------------------------
 // File names
 // ---------------------------------------------------------------------------------------------
 

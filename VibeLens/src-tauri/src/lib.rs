@@ -91,6 +91,7 @@ pub fn run() {
             commands::pg::pg_cancel,
             commands::pg::pg_schema_metadata,
             commands::files::export_file,
+            commands::files::export_parquet,
             commands::import::import_scan,
             commands::import::import_choose_file,
             commands::import::import_text,

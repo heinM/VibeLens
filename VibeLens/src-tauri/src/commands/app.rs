@@ -12,6 +12,9 @@ pub struct AppInfo {
     pub workspace_dir: String,
     /// "keychain" | "memory" (memory = secrets not persisted; shown as a warning banner)
     pub vault_backend: String,
+    /// Whether this build can write Parquet files (it needs Arrow, which comes with the
+    /// `iceberg` feature). The export menu hides the option when it cannot.
+    pub parquet_export: bool,
 }
 
 #[tauri::command]
@@ -21,6 +24,7 @@ pub async fn app_info(state: State<'_, AppState>) -> CmdResult<AppInfo> {
         config_dir: state.config_dir.display().to_string(),
         workspace_dir: state.workspace.root().display().to_string(),
         vault_backend: state.vault_backend.to_string(),
+        parquet_export: vibelens_core::transfer::PARQUET_SUPPORTED,
     })
 }
 

@@ -203,6 +203,12 @@ export const api = {
   // files
   /** Native Save dialog, then writes the file. Resolves to the saved path, or null if cancelled. */
   exportFile: (suggestedName: string, contents: string) => invoke<string | null>("export_file", { suggestedName, contents }),
+  /**
+   * Writes the rows the grid holds as a Parquet file (encoded in Rust) where the user chooses; null if
+   * cancelled. The rows are sent as they are, masked markers included: Rust never has the real values.
+   */
+  exportParquet: (suggestedName: string, columns: T.ColumnMeta[], rows: T.Cell[][]) =>
+    invoke<T.ParquetExported | null>("export_parquet", { suggestedName, columns, rows }),
 
   // valkey
   vkServerInfo: (profileId: string) => invoke<T.ValkeyServerInfo>("vk_server_info", { profileId }),

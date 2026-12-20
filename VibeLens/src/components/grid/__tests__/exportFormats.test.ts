@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { UTF8_BOM, suggestFileName, toCsv, toJson, toMarkdownTable, toSqlInserts } from "../exportFormats";
+import { UTF8_BOM, suggestFileName, toCsv, toJson, toMarkdownTable, toSqlInserts, parquetTextNote } from "../exportFormats";
 import type { Cell } from "../../../ipc/types";
 
 const cols = [
@@ -168,5 +168,16 @@ describe("exporting values that were cut when they were read", () => {
     expect(() => toSqlInserts(cols2, rows2, { schema: "public", name: "docs" })).toThrow(/body/);
     // Rows without a cut value still export.
     expect(toSqlInserts(cols2, [["1", "fine"]], { name: "docs" })).toContain("(1, 'fine')");
+  });
+});
+
+describe("parquetTextNote", () => {
+  it("says nothing when every column kept its type", () => {
+    expect(parquetTextNote([{ name: "id", asText: false }])).toBe("");
+  });
+  it("names the columns that were written as text", () => {
+    expect(parquetTextNote([{ name: "id", asText: false }, { name: "card", asText: true }])).toBe(". 1 column was written as text: card");
+    const many = ["a", "b", "c", "d", "e"].map((name) => ({ name, asText: true }));
+    expect(parquetTextNote(many)).toBe(". 5 columns were written as text: a, b, c and 2 more");
   });
 });

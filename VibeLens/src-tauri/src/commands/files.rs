@@ -19,6 +19,53 @@ pub async fn export_file(
             "export is larger than 512 MiB".into(),
         )));
     }
+    save_as(app, suggested_name, contents.into_bytes()).await
+}
+
+/// How a result was written as Parquet, for the confirmation the UI shows.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParquetExported {
+    pub path: String,
+    pub rows: usize,
+    pub columns: Vec<vibelens_core::transfer::ExportedColumn>,
+}
+
+/// Writes the rows the grid holds as a Parquet file at a location the user picks. Returns
+/// `None` if the user cancelled.
+///
+/// The rows come from the webview on purpose: they are what the grid shows, so on a
+/// connection that masks personal data they hold `$masked` markers and this command never
+/// sees the real values (it does not run the query again). Markers are written as the same
+/// placeholder the CSV export uses.
+#[tauri::command]
+pub async fn export_parquet(
+    app: AppHandle,
+    suggested_name: String,
+    columns: Vec<vibelens_core::model::ColumnMeta>,
+    rows: Vec<Vec<vibelens_core::model::Cell>>,
+) -> CmdResult<Option<ParquetExported>> {
+    // Encoded before the Save dialog opens, so a result that cannot be written fails first.
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        vibelens_core::transfer::result_to_parquet(&columns, &rows)
+    })
+    .await
+    .map_err(|e| err(CoreError::Other(format!("Parquet export failed: {e}"))))?
+    .map_err(err)?;
+    let path = save_as(app, suggested_name, out.bytes).await?;
+    Ok(path.map(|path| ParquetExported {
+        path,
+        rows: out.rows,
+        columns: out.columns,
+    }))
+}
+
+/// Shows the native "Save" dialog and writes `bytes` to the chosen path; `None` if cancelled.
+async fn save_as(
+    app: AppHandle,
+    suggested_name: String,
+    bytes: Vec<u8>,
+) -> CmdResult<Option<String>> {
     let name: String = suggested_name
         .chars()
         .map(|c| {
@@ -44,7 +91,7 @@ pub async fn export_file(
             "unsupported save location: {e}"
         )))
     })?;
-    write_private(&path, contents.into_bytes())
+    write_private(&path, bytes)
         .await
         .map_err(|e| err(CoreError::Io(e)))?;
     Ok(Some(path.display().to_string()))
