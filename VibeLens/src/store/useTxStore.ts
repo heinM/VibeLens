@@ -45,7 +45,7 @@ export const useTxStore = create<TxStore>((set) => ({
     set((s) => {
       const cur = s.byTab[tabId] ?? EMPTY;
       const tx = reconcile(cur.tx, reported, endedByTab);
-      if (tx.state === cur.tx.state && tx.busy === cur.tx.busy && tx.sinceMs === cur.tx.sinceMs && !where) return s;
+      if (tx.state === cur.tx.state && tx.busy === cur.tx.busy && tx.sinceMs === cur.tx.sinceMs && (tx.ended ?? null) === (cur.tx.ended ?? null) && !where) return s;
       return { byTab: { ...s.byTab, [tabId]: { ...cur, tx, profileId: where?.profileId ?? cur.profileId, database: where ? where.database : cur.database } } };
     }),
   touch: (tabId) => set((s) => ({ byTab: { ...s.byTab, [tabId]: { ...(s.byTab[tabId] ?? EMPTY), lastActivityMs: Date.now() } } })),

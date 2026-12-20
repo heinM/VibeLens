@@ -357,6 +357,39 @@ fn column_meta(st: &tokio_postgres::Statement) -> Vec<ColumnMeta> {
         .collect()
 }
 
+/// Sends a `COMMIT` that the server will answer with `ROLLBACK` (see `run_script`), and
+/// reports it as that.
+async fn run_doomed_commit(
+    client: &Client,
+    st: &tokio_postgres::Statement,
+    idx: usize,
+    tx: &mpsc::Sender<QueryEvent>,
+) -> std::result::Result<bool, Stop> {
+    let t0 = Instant::now();
+    let no_params: [&(dyn ToSql + Sync); 0] = [];
+    client.execute_raw(st, no_params.iter().copied()).await?;
+    emit(
+        tx,
+        QueryEvent::StatementDone {
+            statement_index: idx,
+            command_tag: Some("ROLLBACK".into()),
+            rows_affected: None,
+            row_count: 0,
+            truncated: false,
+            elapsed_ms: elapsed_ms(t0),
+        },
+    )
+    .await?;
+    emit(
+        tx,
+        QueryEvent::Notice {
+            message: COMMIT_ROLLED_BACK.into(),
+        },
+    )
+    .await?;
+    Ok(false)
+}
+
 /// Runs one prepared statement and streams its result. `Ok(true)` means the result was cut off
 /// at `opts.max_rows`: the rest of it is still arriving on `client`, so whatever is sent next
 /// on this connection waits until the server has produced every remaining row.
@@ -683,6 +716,21 @@ pub(super) struct ScriptCtx<'a> {
     /// The session is in an aborted transaction, which refuses the setup like everything else
     /// but `ROLLBACK`. The timeout a previous run set on this kept session still applies.
     pub skip_setup: bool,
+    /// Manual commit: nothing may become permanent except by a commit. When a statement of
+    /// the script ends the transaction and more follow, a new one is opened for them; and a
+    /// string of several commands, inside which that cannot be done, is refused.
+    pub manual: bool,
+}
+
+/// Said when `COMMIT` is sent in a failed transaction: the server rolls back and answers
+/// `ROLLBACK`, and so does the run.
+const COMMIT_ROLLED_BACK: &str = "COMMIT was answered with ROLLBACK: a statement in this transaction had failed, so the server rolled the transaction back. Nothing in it was committed.";
+
+/// The statement asks the server to commit the open transaction (`COMMIT`, `END`).
+pub(super) fn commits(sql: &str) -> bool {
+    let w = leading_words(&normalise(sql), 2);
+    matches!(w.first().map(String::as_str), Some("COMMIT" | "END"))
+        && w.get(1).map(String::as_str) != Some("PREPARED")
 }
 
 pub(super) async fn run_script(
@@ -701,6 +749,7 @@ pub(super) async fn run_script(
         begin,
         keep_tx,
         skip_setup,
+        manual,
     } = *ctx;
     let fail = |statement_index: Option<usize>, error: CoreError| Outcome::Failed {
         statement_index,
@@ -803,9 +852,27 @@ pub(super) async fn run_script(
                 ),
             );
         }
+        // On a tab's session a COMMIT can meet a transaction that a statement of an earlier
+        // run left failed. The server then rolls back and answers ROLLBACK; the driver passes
+        // on no command tag, so the server is asked first what the COMMIT is about to do.
+        let doomed = keep_tx
+            && commits(stmt)
+            && matches!(
+                super::session::probe(client).await,
+                super::session::Probe::Aborted
+            );
         let mut simple = false;
         let result = match client.prepare(stmt).await {
+            Ok(st) if doomed => run_doomed_commit(client, &st, idx, tx).await,
             Ok(st) => run_prepared(client, stmt, &st, idx, opts, tx).await,
+            Err(e) if manual && is_multi_command_error(&e) => {
+                return fail(
+                    Some(idx),
+                    CoreError::Invalid(
+                        "This statement holds several commands that could not be told apart, so it would be sent as one string. In manual commit mode that is refused: a COMMIT inside it would let the commands after it become permanent on their own. Run the commands one by one, or switch the tab to auto-commit.".into(),
+                    ),
+                );
+            }
             // Several commands in one string (the splitter could not separate them). Never done
             // in read-only mode: a simple-protocol string could contain its own COMMIT.
             Err(e) if !opts.read_only && is_multi_command_error(&e) => {
@@ -838,6 +905,15 @@ pub(super) async fn run_script(
                     && let Some(state) = tx_effect(stmt)
                 {
                     txstate.store(state, Ordering::SeqCst);
+                    // Manual commit: what follows the script's own COMMIT or ROLLBACK must
+                    // not run outside a transaction, where every statement commits by itself.
+                    if manual && state == TX_CLEAN && idx + 1 < statements.len() {
+                        match client.batch_execute("BEGIN").await {
+                            Ok(()) => txstate.store(TX_OPEN, Ordering::SeqCst),
+                            // Never `Stale`: statements of the user's have run already.
+                            Err(e) => return fail(Some(idx + 1), map_pg_error(&e)),
+                        }
+                    }
                 }
             }
             Err(Stop::Failed(e)) => return fail(Some(idx), e),
@@ -1079,6 +1155,7 @@ impl PgHandle {
                 begin: false,
                 keep_tx: false,
                 skip_setup: false,
+                manual: false,
             };
             let outcome = {
                 let Some(client) = conn.client() else {

@@ -49,7 +49,9 @@ pub use import::{
     DEFAULT_BATCH_ROWS, ImportColumn, ImportPlan, ImportSql, NewColumn, RowBatches, allowed_type,
     import_guard, import_sql,
 };
-pub use session::{COMMIT_GUARD, MANUAL_UNAVAILABLE, PgTab, commit_guard_reason, script_commits};
+pub use session::{
+    COMMIT_GUARD, MANUAL_UNAVAILABLE, PgTab, commit_guard_reason, masked_tab_run, script_commits,
+};
 
 /// Checks a capitec/pg-proxy health listener: `GET <health_url>/ready` must answer 200.
 /// 503 means the proxy runs but its database backend is unhealthy.

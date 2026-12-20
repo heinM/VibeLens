@@ -4,12 +4,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, asError } from "../ipc/commands";
 import type { ConnectionProfile, ErrorPayload, PgTabArgs, TabTx } from "../ipc/types";
-import { NO_TX, holdsTransaction, idleWarning, manualCommitUnavailable, modeSwitchBlocked, tabRunArgs, type CommitMode } from "../lib/txState";
+import { NO_TX, endedNotice, holdsTransaction, idleWarning, manualCommitUnavailable, modeSwitchBlocked, tabRunArgs, type CommitMode } from "../lib/txState";
 import { selectTabTx, useTxStore } from "../store/useTxStore";
 import { showToast } from "../components/grid/toast";
 
 /** How often a tab with an open transaction asks whether its session is still there. No round trip to the server. */
 const STATUS_POLL_MS = 3000;
+
+/**
+ * Passes the engine's report to the store. When the report says how the tab's transaction ended in a
+ * cancelled run (a COMMIT that had completed, or one that may or may not have), the user is told that
+ * first: the tab must never fall back on "nothing was committed" for it.
+ */
+function reportTx(tabId: string, reported: TabTx, where?: { profileId: string; database: string | null }, endedByTab = false): void {
+  const notice = endedNotice(selectTabTx(tabId)(useTxStore.getState()).tx, reported);
+  if (notice) showToast({ title: notice.title, detail: notice.detail, tone: notice.tone, durationMs: 12_000 });
+  useTxStore.getState().report(tabId, reported, where, endedByTab);
+}
 
 export interface TabTransaction {
   /** False for every engine but PostgreSQL: nothing below applies and nothing is rendered. */
@@ -67,7 +78,7 @@ export function useTabTransaction(tabId: string, profile: ConnectionProfile | nu
     api
       .pgTabStatus(profileId, database, tabId)
       .then((st) => {
-        if (!stale && seq === opSeq.current) useTxStore.getState().report(tabId, st, { profileId, database });
+        if (!stale && seq === opSeq.current) reportTx(tabId, st, { profileId, database });
       })
       .catch(() => undefined);
     return () => {
@@ -96,7 +107,7 @@ export function useTabTransaction(tabId: string, profile: ConnectionProfile | nu
       api
         .pgTabStatus(profileId, database, tabId)
         .then((st) => {
-          if (seq === opSeq.current && !runningRef.current && !endingRef.current) useTxStore.getState().report(tabId, st);
+          if (seq === opSeq.current && !runningRef.current && !endingRef.current) reportTx(tabId, st);
         })
         .catch(() => undefined);
     }, STATUS_POLL_MS);
@@ -113,7 +124,7 @@ export function useTabTransaction(tabId: string, profile: ConnectionProfile | nu
       // A run can end the transaction itself (a typed COMMIT or ROLLBACK), so "none" is believed.
       onTransaction: (status: TabTx) => {
         opSeq.current++;
-        useTxStore.getState().report(tabId, status, { profileId, database }, true);
+        reportTx(tabId, status, { profileId, database }, true);
         useTxStore.getState().touch(tabId);
       },
     };
@@ -136,6 +147,8 @@ export function useTabTransaction(tabId: string, profile: ConnectionProfile | nu
         // commit, or gone with its session.
         if (err.code !== "confirm_required") {
           const lost = err.code === "not_connected";
+          // A session that went while COMMIT was in flight comes back as "lost" with `ended:
+          // "commitUnknown"`, and the banner then says so instead of "nothing was committed".
           await api
             .pgTabStatus(profileId, database, tabId)
             .then((st) => useTxStore.getState().report(tabId, lost && st.state === "none" ? { ...NO_TX, state: "lost" } : st, undefined, !lost))

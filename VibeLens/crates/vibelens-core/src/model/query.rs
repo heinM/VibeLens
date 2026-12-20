@@ -204,6 +204,25 @@ pub struct TabTx {
     pub since_ms: Option<u64>,
     /// A statement, a cancel or a commit is in flight on the session.
     pub busy: bool,
+    /// How the transaction the tab held before came to an end, when that happened in a run
+    /// that did not finish (it was cancelled, or its session was lost). Without it the tab
+    /// could only guess, and "nothing was committed" would be a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<TxEnd>,
+}
+
+/// See [`TabTx::ended`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TxEnd {
+    /// A `COMMIT` in the run completed: what came before it is permanent.
+    Committed,
+    /// A `ROLLBACK` in the run completed: nothing was committed.
+    RolledBack,
+    /// A `COMMIT` was in flight when the run stopped: it may or may not have gone through.
+    CommitUnknown,
+    /// The transaction is no longer open and the engine cannot say how it ended.
+    Unknown,
 }
 
 /// Bounded, fully-materialised result (agent tools, tests).

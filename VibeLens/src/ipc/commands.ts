@@ -159,6 +159,8 @@ export const api = {
   /** Commits or rolls back the tab's open transaction. A commit on production needs `confirmed`. */
   pgTabEnd: (args: { profileId: string; database: string | null; key: string; commit: boolean; confirmed?: boolean }) =>
     invoke<T.TabTx>("pg_tab_end", { profileId: args.profileId, database: args.database, key: args.key, commit: args.commit, confirmed: args.confirmed ?? false }),
+  /** Sent once when the UI starts: `keys` are the tabs that exist. Sessions kept for any other tab are released. */
+  pgTabsSweep: (keys: string[]) => invoke<number>("pg_tabs_sweep", { keys }),
   /** The tab is closing or leaving the connection: its kept session is released (an open transaction is rolled back). */
   pgTabRelease: (profileId: string, database: string | null, key: string) => invoke<void>("pg_tab_release", { profileId, database, key }),
   /** Tables + columns + indexes + FKs for a database (optionally one schema). Cache it: see lib/schemaCache.ts. */

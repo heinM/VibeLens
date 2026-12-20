@@ -93,6 +93,7 @@ pub fn run() {
             commands::pg::pg_tab_status,
             commands::pg::pg_tab_end,
             commands::pg::pg_tab_release,
+            commands::pg::pg_tabs_sweep,
             commands::pg::pg_schema_metadata,
             commands::files::export_file,
             commands::files::export_parquet,

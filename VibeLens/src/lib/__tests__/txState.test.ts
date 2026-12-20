@@ -4,7 +4,11 @@ import {
   DEFAULT_IDLE_WARN_SECS,
   NO_TX,
   closePrompt,
+  COMMIT_UNKNOWN_MESSAGE,
+  LOST_MESSAGE,
   countOpenTransactions,
+  endedNotice,
+  lostMessage,
   formatIdle,
   holdsTransaction,
   idleWarning,
@@ -69,7 +73,7 @@ describe("badge", () => {
     expect(txBadge(open)?.label).toBe("Transaction open");
     expect(txBadge(aborted)?.tone).toBe("aborted");
     expect(txBadge(aborted)?.title).toContain("rolled back");
-    expect(txBadge(lost)?.title).toContain("Nothing in it was committed");
+    expect(txBadge(lost)?.title).toMatch(/nothing in it was committed/);
     expect(holdsTransaction(lost)).toBe(false);
   });
 });
@@ -146,5 +150,61 @@ describe("closing a tab", () => {
     expect(countOpenTransactions(["a", "b", "c", "d", "e"], byTab)).toBe(2);
     // A closed tab's entry does not count.
     expect(countOpenTransactions(["b"], byTab)).toBe(0);
+  });
+});
+
+describe("a transaction that ended in a cancelled run", () => {
+  const busy: TabTx = { ...open, busy: true };
+
+  it("is not lost when the engine says how it ended", () => {
+    // `COMMIT; <long query>` cancelled during the query: the COMMIT went through.
+    expect(reconcile(busy, { ...NO_TX, ended: "committed" })).toEqual(NO_TX);
+    expect(reconcile(open, { ...NO_TX, ended: "commitUnknown" })).toEqual(NO_TX);
+    expect(reconcile(open, { ...NO_TX, ended: "rolledBack" })).toEqual(NO_TX);
+  });
+
+  it("tells the user what happened to the work, and never that nothing was committed when a COMMIT may have gone through", () => {
+    const committed = endedNotice(open, { ...NO_TX, ended: "committed" });
+    expect(committed?.title).toBe("The transaction was committed");
+    expect(committed?.detail).toContain("permanent");
+    const unknown = endedNotice(busy, { ...NO_TX, ended: "commitUnknown" });
+    expect(unknown?.tone).toBe("error");
+    expect(unknown?.title).toContain("may or may not");
+    for (const ended of ["committed", "commitUnknown", "unknown"] as const) {
+      const n = endedNotice(open, { ...NO_TX, ended });
+      expect(`${n?.title} ${n?.detail}`).not.toMatch(/nothing .* was committed/i);
+    }
+    expect(endedNotice(open, { ...NO_TX, ended: "rolledBack" })?.detail).toContain("Nothing in the transaction was committed");
+    // Also when what follows the COMMIT left a new transaction behind (manual commit).
+    expect(endedNotice(open, { ...busy, ended: "committed" })?.title).toBe("The transaction was committed");
+  });
+
+  it("says nothing when there is nothing to add, or the tab had no transaction", () => {
+    expect(endedNotice(open, NO_TX)).toBeNull();
+    expect(endedNotice(open, aborted)).toBeNull();
+    // After a reload the tab knows of nothing: an old report is not news.
+    expect(endedNotice(NO_TX, { ...NO_TX, ended: "committed" })).toBeNull();
+    expect(endedNotice(lost, { ...NO_TX, ended: "committed" })).toBeNull();
+  });
+
+  it("does not carry the report into the state the tab keeps", () => {
+    expect(reconcile(open, { ...aborted, ended: "committed" })).toEqual(aborted);
+  });
+});
+
+describe("a lost transaction", () => {
+  it("says nothing was committed only when that is known", () => {
+    expect(lostMessage(reconcile(open, lost))).toBe(LOST_MESSAGE);
+    expect(lostMessage(reconcile(open, NO_TX))).toBe(LOST_MESSAGE);
+    // The session went while COMMIT was in flight.
+    const unknown = reconcile(open, { ...lost, ended: "commitUnknown" });
+    expect(unknown.state).toBe("lost");
+    expect(lostMessage(unknown)).toBe(COMMIT_UNKNOWN_MESSAGE);
+    expect(txBadge(unknown)?.title).toBe(COMMIT_UNKNOWN_MESSAGE);
+    // The session vanished while a statement or a cancel was still in flight on it.
+    const midRun = reconcile({ ...open, busy: true }, NO_TX);
+    expect(midRun.state).toBe("lost");
+    expect(lostMessage(midRun)).not.toMatch(/nothing in it was committed/i);
+    expect(lostMessage(midRun)).toContain("may have gone through");
   });
 });

@@ -32,6 +32,14 @@ export function CloseGuard() {
     return useWorkspaceStore.subscribe((s) => report(s.tabs));
   }, []);
 
+  // Once, when the UI starts: tell the engine which tabs exist, so that a session kept for a tab
+  // that was not restored (the UI was reloaded while it was open) is released and rolled back.
+  // Only with the restored tab list in hand: an empty list would release every tab's session.
+  useEffect(() => {
+    if (!useWorkspaceStore.persist.hasHydrated()) return;
+    void api.pgTabsSweep(useWorkspaceStore.getState().tabs.map((t) => t.id)).catch(() => {});
+  }, []);
+
   useEffect(() => {
     let last = -1;
     const report = () => {

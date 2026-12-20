@@ -8,7 +8,9 @@
 //! A pinned session is released
 //! - when a run, Commit or Rollback leaves no transaction open (checked on the server, not
 //!   guessed from the text),
-//! - when the tab closes or switches connection ([`PgHandle::tab_release`]),
+//! - when the tab closes or switches connection ([`PgHandle::tab_release`]); a release that
+//!   arrives while a run of the tab is still going is honoured when that run ends,
+//! - when the webview starts and no longer has the tab ([`PgHandle::tab_sweep`]),
 //! - when the connection is disconnected or replaced ([`PgHandle::close`]),
 //!
 //! and always through `PooledConn::release` (session reset, then back to the pool) or by
@@ -17,9 +19,13 @@
 //! If a pinned session dies, its transaction died with it. That is never papered over by
 //! running on a fresh session: the tab is told the transaction is gone, once, and only then
 //! starts again from nothing.
+//!
+//! A tab has one main run at a time, enforced here: its key is registered when the run starts,
+//! not when it ends with something to keep. And in manual commit mode nothing becomes permanent
+//! except by a `COMMIT`: a script that ends the transaction and goes on gets a new one.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,10 +38,11 @@ use super::PgHandle;
 use super::connect::LIVENESS_TIMEOUT;
 use super::error::{is_connection_lost, map_pg_error};
 use super::exec::{
-    End, NO_STATEMENT, Outcome, PooledConn, REOPENED_NOTICE, ScriptCtx, TX_CLEAN, TX_OPEN,
-    is_tx_control, leading_words, normalise, run_script, split_script,
+    End, NO_STATEMENT, Outcome, PooledConn, REOPENED_NOTICE, ScriptCtx, TX_CLEAN, TX_OPEN, commits,
+    is_tx_control, leading_words, normalise, run_script, split_script, tx_effect,
 };
 use crate::error::{CoreError, Result};
+use crate::masking::ResultMasker;
 use crate::model::*;
 
 /// The SQL tab a run belongs to.
@@ -59,6 +66,7 @@ pub struct PgTab {
 
 pub(super) const LOST: &str = "The connection was lost while this tab had an open transaction. The transaction is gone and nothing in it was committed. Run the statements again to redo the work.";
 const COMMIT_UNKNOWN: &str = "The connection was lost while the transaction was being committed. It may or may not have been committed; check the data before you repeat the work.";
+const RUNNING: &str = "This tab is already running a statement. Wait for it to finish or cancel it; to run a second query next to it, use Run alongside.";
 const BUSY: &str = "This tab's session is still busy with another statement. A tab with an open transaction has one session, so its statements run one at a time: wait for the statement to finish, or cancel it.";
 const ABORTED: &str = "A statement in this tab's transaction failed, so the server refuses everything until the transaction is rolled back. Roll it back, then run the statements again.";
 const NO_READ_ONLY_INSIDE: &str = "This tab has an open transaction, and read-only mode cannot be enforced inside it. Commit or roll it back first, or turn read-only off.";
@@ -72,7 +80,74 @@ const LOST_TX: TabTx = TabTx {
     state: TxState::Lost,
     since_ms: None,
     busy: false,
+    ended: None,
 };
+
+/// The status and the words for a transaction that went with its session. `commit_unknown`:
+/// a `COMMIT` was in flight, so "nothing was committed" cannot be said.
+fn lost_tx(commit_unknown: bool) -> (TabTx, &'static str) {
+    if commit_unknown {
+        (
+            TabTx {
+                ended: Some(TxEnd::CommitUnknown),
+                ..LOST_TX
+            },
+            COMMIT_UNKNOWN,
+        )
+    } else {
+        (LOST_TX, LOST)
+    }
+}
+
+/// How the statements that completed (`done`) left the transaction the run started in, if one
+/// of them ended it: the first that did decides, later ones act on transactions of their own.
+fn ended_by(done: &[String]) -> Option<TxEnd> {
+    done.iter().find_map(|s| {
+        (tx_effect(s) == Some(TX_CLEAN)).then(|| {
+            if commits(s) {
+                TxEnd::Committed
+            } else {
+                TxEnd::RolledBack
+            }
+        })
+    })
+}
+
+/// What a tab is told when it asks for something on a transaction that ended while a cancel
+/// was settling, before the tab had heard of it. Never "nothing was committed" unless that
+/// is known.
+fn ended_words(ended: TxEnd) -> &'static str {
+    match ended {
+        TxEnd::Committed => {
+            "This tab's transaction was committed before the last run was cancelled, so none is open now. Nothing was run this time; run the statements again if you still want them."
+        }
+        TxEnd::RolledBack => {
+            "This tab's transaction was rolled back before the last run was cancelled, so none is open now and nothing in it was committed. Nothing was run this time."
+        }
+        TxEnd::CommitUnknown => {
+            "The last run was cancelled while COMMIT was still waiting for the server, and the transaction is no longer open: it may or may not have been committed. Nothing was run this time; check the data before you repeat the work."
+        }
+        TxEnd::Unknown => {
+            "This tab's transaction ended while the last run was being cancelled, and the server did not say how. Nothing was run this time; check the data before you repeat the work."
+        }
+    }
+}
+
+/// A first run's registration (see [`Pin::provisional`]): forgotten when the run is over
+/// unless the run kept its session, however the run ends.
+struct FirstRun<'a> {
+    handle: &'a PgHandle,
+    key: &'a str,
+    pin: Arc<Pin>,
+}
+
+impl Drop for FirstRun<'_> {
+    fn drop(&mut self) {
+        if self.pin.provisional.load(Ordering::SeqCst) {
+            self.handle.unpin(self.key, &self.pin);
+        }
+    }
+}
 
 /// Holds one of the handle's slots for tab runs (see [`PgHandle::tab_slot`]).
 pub(super) struct TabSlot<'a>(&'a PgHandle);
@@ -87,6 +162,10 @@ struct Pin {
     /// `None` inside while a run, a cancel or a commit has the session out.
     conn: Arc<tokio::sync::Mutex<Option<PooledConn>>>,
     status: Mutex<TabTx>,
+    /// The tab's first run is going and nothing is kept yet. The pin is registered from the
+    /// start all the same, so that a release that arrives meanwhile (the tab was closed) is
+    /// seen when the run ends, and a second run for the tab cannot start next to it.
+    provisional: AtomicBool,
 }
 
 impl Pin {
@@ -99,24 +178,33 @@ impl Pin {
 #[derive(Default)]
 pub(super) struct TabSessions {
     pins: HashMap<String, Arc<Pin>>,
-    /// Tabs whose session died outside a run (found by a status check). The tab's next run is
-    /// refused with [`LOST`] and clears the entry, so the loss cannot go unnoticed.
-    lost: HashSet<String>,
+    /// Tabs whose session died outside a run (found by a status check, or while a cancel was
+    /// settling). The tab's next run is refused with [`LOST`] and clears the entry, so the
+    /// loss cannot go unnoticed. `true`: a `COMMIT` was in flight ([`COMMIT_UNKNOWN`]).
+    lost: HashMap<String, bool>,
+    /// Tabs whose transaction ended while a cancel was settling, after the run had reported:
+    /// how it ended, for the tab's next status check. Cleared by its next run or release.
+    ended: HashMap<String, TxEnd>,
 }
 
 impl TabSessions {
+    /// Sessions kept for a transaction. A first run still going is counted as a run.
     pub(super) fn count(&self) -> usize {
-        self.pins.len()
+        self.pins
+            .values()
+            .filter(|p| !p.provisional.load(Ordering::SeqCst))
+            .count()
     }
 
     pub(super) fn clear(&mut self) {
         // Dropping a pinned connection closes it, which ends its transaction on the server.
         self.pins.clear();
         self.lost.clear();
+        self.ended.clear();
     }
 }
 
-enum Probe {
+pub(super) enum Probe {
     Idle,
     Open,
     Aborted,
@@ -127,9 +215,12 @@ enum Probe {
 /// is its own transaction, so the transaction's start time is the statement's; inside one it is
 /// the earlier time the block began. In an aborted transaction the server refuses the question
 /// itself with SQLSTATE 25P02. The driver does not expose the protocol's own status byte.
-async fn probe(client: &Client) -> Probe {
+///
+/// Every name in it is schema-qualified, the operator too: the session is the user's, and a
+/// `<>` of their own earlier in `search_path` must not answer in the server's place.
+pub(super) async fn probe(client: &Client) -> Probe {
     let q = client.simple_query(
-        "SELECT pg_catalog.transaction_timestamp() <> pg_catalog.statement_timestamp()",
+        "SELECT pg_catalog.transaction_timestamp() OPERATOR(pg_catalog.<>) pg_catalog.statement_timestamp()",
     );
     match tokio::time::timeout(LIVENESS_TIMEOUT, q).await {
         Err(_) => Probe::Lost,
@@ -180,11 +271,44 @@ pub const COMMIT_GUARD: &str = "COMMIT makes every change in this tab's open tra
 /// transaction open is different: the writes were sent earlier, and this is the statement
 /// that makes them permanent.
 ///
-/// `holds` is what the engine itself knows: the tab's session has a transaction open
-/// ([`PgHandle::tab_status`]). The tab's own word (`manual`, `expect_open`) can only add to it.
-pub fn commit_guard_reason(sql: &str, tab: &PgTab, holds: bool) -> Option<String> {
-    ((holds || tab.manual || tab.expect_open) && script_commits(sql))
-        .then(|| COMMIT_GUARD.to_string())
+/// Whether the tab holds a transaction is deliberately not asked: the answer could change
+/// between this check and the run (a first run of the tab may still be on its way to keeping
+/// its session), and a `COMMIT` would then run unguarded. Every `COMMIT` in a tab's own run
+/// is confirmed instead; one that finds no transaction open does nothing. A run alongside
+/// never uses the tab's session, so its `COMMIT` cannot end the tab's transaction.
+pub fn commit_guard_reason(sql: &str, tab: &PgTab) -> Option<String> {
+    (!tab.alongside && script_commits(sql)).then(|| COMMIT_GUARD.to_string())
+}
+
+/// The masker for a run on a connection that masks personal data, and the tab to run it as.
+///
+/// One statement that only reads role and privilege catalogs is exempt from value masking
+/// ([`ResultMasker::for_script`]). That judgement is made from the statement's text, which is
+/// only sound on a session nothing of the user's has touched: on a session a tab keeps, a
+/// temporary table named like a catalog is found first, and its rows would arrive unmasked.
+/// So an exempt run never runs on a kept session, by construction rather than by checking
+/// what the tab holds at this moment (a first run may be about to keep one):
+/// - a tab in manual commit mode, or one that holds or expects a transaction, gets no
+///   exemption and runs where it would have;
+/// - any other tab run that is exempt is sent down the path of a run alongside: a pooled
+///   session, reset before and after, never the tab's, never kept.
+pub fn masked_tab_run(sql: &str, tab: Option<PgTab>, holds: bool) -> (ResultMasker, Option<PgTab>) {
+    let masker = ResultMasker::for_script(EngineKind::Postgres, sql);
+    if !masker.is_exempt() {
+        return (masker, tab);
+    }
+    match tab {
+        None => (masker, None),
+        Some(t) if t.alongside => (masker, Some(t)),
+        Some(t) if !t.manual && !t.expect_open && !holds => (
+            masker,
+            Some(PgTab {
+                alongside: true,
+                ..t
+            }),
+        ),
+        Some(t) => (ResultMasker::default(), Some(t)),
+    }
 }
 
 fn failed(statement_index: Option<usize>, error: CoreError) -> End {
@@ -249,8 +373,9 @@ impl PgHandle {
         }
     }
 
-    /// Parks `conn` under `key`. `was_pinned` says the pin was already registered: if it no
-    /// longer is, the tab was closed meanwhile and the session goes back (reset) instead.
+    /// Parks `conn` under `key`, where `pin` has been registered since the run began. If it
+    /// no longer is, the tab was released meanwhile (closed, or moved to another connection):
+    /// the session goes back through the reset instead, which rolls its transaction back.
     fn park(
         &self,
         key: &str,
@@ -258,11 +383,9 @@ impl PgHandle {
         mut slot: OwnedMutexGuard<Option<PooledConn>>,
         conn: PooledConn,
         state: TxState,
-        was_pinned: bool,
     ) -> TabTx {
-        let mut tabs = self.tabs();
-        let still = tabs.pins.get(key).is_some_and(|p| Arc::ptr_eq(p, pin));
-        if was_pinned && !still {
+        let tabs = self.tabs();
+        if !tabs.pins.get(key).is_some_and(|p| Arc::ptr_eq(p, pin)) {
             drop(tabs);
             conn.release();
             return TabTx::default();
@@ -275,9 +398,7 @@ impl PgHandle {
             *st
         };
         *slot = Some(conn);
-        if !still {
-            tabs.pins.insert(key.to_string(), Arc::clone(pin));
-        }
+        pin.provisional.store(false, Ordering::SeqCst);
         status
     }
 
@@ -299,15 +420,40 @@ impl PgHandle {
             };
             return self.run(statements, opts, cancel, tx).await;
         }
-        let (was_lost, existing) = {
+        let (was_lost, existing, ended) = {
             let mut tabs = self.tabs();
-            (tabs.lost.remove(&tab.key), tabs.pins.get(&tab.key).cloned())
+            let existing = tabs.pins.get(&tab.key).cloned();
+            // One main run per tab at a time, decided here and not only in the UI: two first
+            // runs would each end with a session to keep under the one key.
+            if existing
+                .as_ref()
+                .is_some_and(|p| p.provisional.load(Ordering::SeqCst))
+            {
+                return failed(None, CoreError::Invalid(RUNNING.into()));
+            }
+            let ended = tabs.ended.remove(&tab.key);
+            (tabs.lost.remove(&tab.key), existing, ended)
         };
         // Lost while the tab was idle, or the session is simply not here any more (the whole
         // connection was closed or dialed again since): say so instead of starting afresh.
-        if was_lost || (existing.is_none() && tab.expect_open) {
-            tell(tx, LOST_TX).await;
-            return failed(None, CoreError::NotConnected(LOST.into()));
+        if let (None, None, true, Some(ended)) = (was_lost, &existing, tab.expect_open, ended) {
+            // Not lost: it ended while a cancel was settling, and the tab has not heard yet
+            // (it still expects it open). It is told how, and nothing runs on a new session
+            // as if it were the old transaction.
+            tell(
+                tx,
+                TabTx {
+                    ended: Some(ended),
+                    ..TabTx::default()
+                },
+            )
+            .await;
+            return failed(None, CoreError::Invalid(ended_words(ended).into()));
+        }
+        if was_lost.is_some() || (existing.is_none() && tab.expect_open) {
+            let (status, words) = lost_tx(was_lost.unwrap_or(false));
+            tell(tx, status).await;
+            return failed(None, CoreError::NotConnected(words.into()));
         }
         if statements.is_empty() {
             return End::Finished;
@@ -342,7 +488,31 @@ impl PgHandle {
                     Ok(s) => s,
                     Err(e) => return failed(None, e),
                 };
-                self.run_fresh(statements, opts, cancel, tx, tab).await
+                // Registered before anything runs (see `Pin::provisional`).
+                let pin = Arc::new(Pin {
+                    conn: Arc::new(tokio::sync::Mutex::new(None)),
+                    status: Mutex::new(TabTx::default()),
+                    provisional: AtomicBool::new(true),
+                });
+                let slot = Arc::clone(&pin.conn)
+                    .try_lock_owned()
+                    .expect("a new lock is free");
+                {
+                    let mut tabs = self.tabs();
+                    if tabs.pins.contains_key(&tab.key) {
+                        return failed(None, CoreError::Invalid(RUNNING.into()));
+                    }
+                    tabs.pins.insert(tab.key.clone(), Arc::clone(&pin));
+                }
+                // Whatever the run did not keep is forgotten before its last event goes out,
+                // so that the tab can run again at once.
+                let _first = FirstRun {
+                    handle: self,
+                    key: &tab.key,
+                    pin: Arc::clone(&pin),
+                };
+                self.run_fresh(pin, slot, statements, opts, cancel, tx, tab)
+                    .await
             }
         }
     }
@@ -383,13 +553,42 @@ impl PgHandle {
         let txstate = AtomicU8::new(TX_OPEN);
         let outcome = self
             .script(
-                &conn, statements, opts, cancel, tx, false, aborted, &progress, &txstate,
+                &conn, statements, opts, cancel, tx, false, aborted, tab.manual, &progress,
+                &txstate,
             )
             .await;
         let current = Some(progress.load(Ordering::SeqCst)).filter(|&i| i != NO_STATEMENT);
         match outcome {
+            // Cancelled after the script itself had ended the transaction (`COMMIT; <long
+            // query>`): there is nothing left to protect, so the session is closed like any
+            // cancelled one. What the tab is told is how the transaction ended, which was not
+            // by the cancel.
+            None if txstate.load(Ordering::SeqCst) == TX_CLEAN => {
+                let ended = ended_by(&statements[..current.unwrap_or(0)]).unwrap_or(TxEnd::Unknown);
+                drop(conn);
+                {
+                    let mut tabs = self.tabs();
+                    if tabs
+                        .pins
+                        .get(&tab.key)
+                        .is_some_and(|p| Arc::ptr_eq(p, &pin))
+                    {
+                        tabs.pins.remove(&tab.key);
+                        tabs.ended.insert(tab.key.clone(), ended);
+                    }
+                }
+                tell(
+                    tx,
+                    TabTx {
+                        ended: Some(ended),
+                        ..TabTx::default()
+                    },
+                )
+                .await;
+                failed(current, CoreError::Cancelled)
+            }
             None => {
-                self.cancel_kept(&tab.key, pin, slot, conn, true, current, tx)
+                self.cancel_kept(&tab.key, pin, slot, conn, statements, current, tx)
                     .await
             }
             // The session did not answer the setup round trip (a socket the network dropped
@@ -409,10 +608,8 @@ impl PgHandle {
                 End::Gone
             }
             Some(o) => {
-                self.settle(
-                    &tab.key, pin, slot, conn, o, true, true, &txstate, statements, tx,
-                )
-                .await
+                self.settle(&tab.key, pin, slot, conn, o, true, &txstate, statements, tx)
+                    .await
             }
         }
     }
@@ -420,8 +617,11 @@ impl PgHandle {
     /// A run for a tab that keeps no session yet: a pooled session, kept afterwards only if a
     /// transaction is open on it. A session found dead before anything of the user's was sent
     /// is replaced once, as in [`run`](Self::run).
+    #[allow(clippy::too_many_arguments)]
     async fn run_fresh(
         &self,
+        pin: Arc<Pin>,
+        slot: OwnedMutexGuard<Option<PooledConn>>,
         statements: &[String],
         opts: &ExecOptions,
         cancel: &CancellationToken,
@@ -450,19 +650,13 @@ impl PgHandle {
             let txstate = AtomicU8::new(TX_CLEAN);
             let outcome = self
                 .script(
-                    &conn, statements, opts, cancel, tx, tab.manual, false, &progress, &txstate,
+                    &conn, statements, opts, cancel, tx, tab.manual, false, tab.manual, &progress,
+                    &txstate,
                 )
                 .await;
             let current = Some(progress.load(Ordering::SeqCst)).filter(|&i| i != NO_STATEMENT);
             // Auto-commit and nothing in the script touched a transaction: nothing to keep.
             let plain = !tab.manual && txstate.load(Ordering::SeqCst) == TX_CLEAN;
-            let pin = Arc::new(Pin {
-                conn: Arc::new(tokio::sync::Mutex::new(None)),
-                status: Mutex::new(TabTx::default()),
-            });
-            let slot = Arc::clone(&pin.conn)
-                .try_lock_owned()
-                .expect("a new lock is free");
             return match outcome {
                 Some(Outcome::Stale(error)) => {
                     conn.discard();
@@ -480,7 +674,7 @@ impl PgHandle {
                     failed(current, CoreError::Cancelled)
                 }
                 None => {
-                    self.cancel_kept(&tab.key, pin, slot, conn, false, current, tx)
+                    self.cancel_kept(&tab.key, pin, slot, conn, statements, current, tx)
                         .await
                 }
                 Some(Outcome::Gone) => {
@@ -489,7 +683,7 @@ impl PgHandle {
                 }
                 Some(o) => {
                     self.settle(
-                        &tab.key, pin, slot, conn, o, !plain, false, &txstate, statements, tx,
+                        &tab.key, pin, slot, conn, o, !plain, &txstate, statements, tx,
                     )
                     .await
                 }
@@ -508,6 +702,7 @@ impl PgHandle {
         tx: &mpsc::Sender<QueryEvent>,
         begin: bool,
         skip_setup: bool,
+        manual: bool,
         progress: &AtomicUsize,
         txstate: &AtomicU8,
     ) -> Option<Outcome> {
@@ -524,6 +719,7 @@ impl PgHandle {
             begin,
             keep_tx: true,
             skip_setup,
+            manual,
         };
         let client = conn.client()?;
         tokio::select! {
@@ -544,7 +740,6 @@ impl PgHandle {
         conn: PooledConn,
         outcome: Outcome,
         had_tx: bool,
-        was_pinned: bool,
         txstate: &AtomicU8,
         statements: &[String],
         tx: &mpsc::Sender<QueryEvent>,
@@ -572,6 +767,7 @@ impl PgHandle {
         if !had_tx && alive {
             // Plain auto-commit: back to the pool through the usual reset.
             conn.release();
+            self.unpin(key, &pin);
             tell(tx, TabTx::default()).await;
             return end;
         }
@@ -592,7 +788,7 @@ impl PgHandle {
                 } else {
                     TxState::Aborted
                 };
-                let status = self.park(key, &pin, slot, conn, state, was_pinned);
+                let status = self.park(key, &pin, slot, conn, state);
                 tell(tx, status).await;
                 end
             }
@@ -600,10 +796,7 @@ impl PgHandle {
                 conn.discard();
                 self.shared.mark_lost();
                 self.unpin(key, &pin);
-                let lost = TabTx {
-                    state: TxState::Lost,
-                    ..TabTx::default()
-                };
+                let lost = LOST_TX;
                 match end {
                     End::Failed {
                         statement_index, ..
@@ -612,12 +805,10 @@ impl PgHandle {
                         // can be said: a COMMIT may have gone through, anything else did not.
                         let committing = statement_index
                             .and_then(|i| statements.get(i))
-                            .is_some_and(|s| {
-                                matches!(first_word(s).as_deref(), Some("COMMIT" | "END"))
-                            });
-                        tell(tx, lost).await;
-                        let msg = if committing { COMMIT_UNKNOWN } else { LOST };
-                        failed(statement_index, CoreError::NotConnected(msg.into()))
+                            .is_some_and(|s| commits(s));
+                        let (status, words) = lost_tx(committing);
+                        tell(tx, status).await;
+                        failed(statement_index, CoreError::NotConnected(words.into()))
                     }
                     End::Finished if txstate.load(Ordering::SeqCst) == TX_OPEN => {
                         // Every statement ran, then the session died with the transaction open.
@@ -639,6 +830,10 @@ impl PgHandle {
     /// In the background the server is asked to stop the statement and the session is looked
     /// at again: kept if a transaction is still there (usually aborted by the cancel), released
     /// if not, and reported lost if the server cannot be reached.
+    ///
+    /// What the tab is told never claims more than is known. A `COMMIT` that completed
+    /// earlier in the run is reported as such; one that was in flight when the cancel came
+    /// may or may not have gone through, and that is what is said.
     #[allow(clippy::too_many_arguments)]
     async fn cancel_kept(
         &self,
@@ -646,10 +841,30 @@ impl PgHandle {
         pin: Arc<Pin>,
         slot: OwnedMutexGuard<Option<PooledConn>>,
         conn: PooledConn,
-        was_pinned: bool,
+        statements: &[String],
         current: Option<usize>,
         tx: &mpsc::Sender<QueryEvent>,
     ) -> End {
+        // The transaction the run started in was ended by a statement that completed.
+        let before = ended_by(&statements[..current.unwrap_or(0)]);
+        let in_flight = current.and_then(|i| statements.get(i));
+        let committing = in_flight.is_some_and(|s| commits(s));
+        // If the server turns out to hold no transaction once the cancel has settled.
+        let if_idle = match in_flight.map(|s| tx_effect(s)) {
+            _ if committing => TxEnd::CommitUnknown,
+            Some(Some(TX_CLEAN)) => before.unwrap_or(TxEnd::RolledBack),
+            _ => before.unwrap_or(TxEnd::Unknown),
+        };
+        let registered = {
+            let tabs = self.tabs();
+            tabs.pins.get(key).is_some_and(|p| Arc::ptr_eq(p, &pin))
+        };
+        if !registered {
+            // The tab was released while the run was going: nobody is left to keep the
+            // session for. Closing it (after the cancel) ends its transaction.
+            drop(conn);
+            return failed(current, CoreError::Cancelled);
+        }
         let status = {
             let mut st = pin.status.lock().unwrap_or_else(|e| e.into_inner());
             if st.state == TxState::None {
@@ -657,11 +872,13 @@ impl PgHandle {
             }
             st.since_ms.get_or_insert_with(now_ms);
             st.busy = true;
-            *st
+            TabTx {
+                ended: before,
+                ..*st
+            }
         };
-        if !was_pinned {
-            self.tabs().pins.insert(key.to_string(), Arc::clone(&pin));
-        }
+        // From here on it is a session kept for a transaction, not a run.
+        pin.provisional.store(false, Ordering::SeqCst);
         tell(tx, status).await;
         let Some(this) = self.me.upgrade() else {
             drop(conn);
@@ -678,13 +895,18 @@ impl PgHandle {
             match state {
                 Probe::Idle => {
                     conn.release();
-                    this.unpin(&key, &pin);
+                    let mut tabs = this.tabs();
+                    if tabs.pins.get(&key).is_some_and(|p| Arc::ptr_eq(p, &pin)) {
+                        tabs.pins.remove(&key);
+                        tabs.ended.insert(key, if_idle);
+                    }
                 }
+                // `park` lets the session go if the tab was released meanwhile.
                 Probe::Open => {
-                    this.park(&key, &pin, slot, conn, TxState::Open, true);
+                    this.park(&key, &pin, slot, conn, TxState::Open);
                 }
                 Probe::Aborted => {
-                    this.park(&key, &pin, slot, conn, TxState::Aborted, true);
+                    this.park(&key, &pin, slot, conn, TxState::Aborted);
                 }
                 Probe::Lost => {
                     conn.discard();
@@ -692,7 +914,7 @@ impl PgHandle {
                     let mut tabs = this.tabs();
                     if tabs.pins.get(&key).is_some_and(|p| Arc::ptr_eq(p, &pin)) {
                         tabs.pins.remove(&key);
-                        tabs.lost.insert(key);
+                        tabs.lost.insert(key, committing);
                     }
                 }
             }
@@ -702,17 +924,24 @@ impl PgHandle {
 
     /// What `key`'s tab holds on this connection right now. Costs no round trip.
     pub fn tab_status(&self, key: &str) -> TabTx {
-        let lost = TabTx {
-            state: TxState::Lost,
-            ..TabTx::default()
-        };
+        let lost = LOST_TX;
         let mut tabs = self.tabs();
-        if tabs.lost.contains(key) {
-            return lost;
+        if let Some(&commit_unknown) = tabs.lost.get(key) {
+            return lost_tx(commit_unknown).0;
         }
         let Some(pin) = tabs.pins.get(key).cloned() else {
-            return TabTx::default();
+            return TabTx {
+                ended: tabs.ended.get(key).copied(),
+                ..TabTx::default()
+            };
         };
+        // The tab's first run is going: nothing is kept yet, and an empty slot is not a loss.
+        if pin.provisional.load(Ordering::SeqCst) {
+            return TabTx {
+                busy: true,
+                ..TabTx::default()
+            };
+        }
         match pin.conn.try_lock() {
             Ok(mut slot) => {
                 if slot
@@ -726,7 +955,7 @@ impl PgHandle {
                     c.discard();
                 }
                 tabs.pins.remove(key);
-                tabs.lost.insert(key.to_string());
+                tabs.lost.insert(key.to_string(), false);
                 drop(tabs);
                 self.shared.mark_lost();
                 lost
@@ -742,16 +971,24 @@ impl PgHandle {
     pub async fn tab_end(&self, key: &str, commit: bool) -> Result<TabTx> {
         let pin = {
             let mut tabs = self.tabs();
-            if tabs.lost.remove(key) {
-                return Err(CoreError::NotConnected(LOST.into()));
+            if let Some(commit_unknown) = tabs.lost.remove(key) {
+                return Err(CoreError::NotConnected(lost_tx(commit_unknown).1.into()));
             }
-            tabs.pins.get(key).cloned()
+            let pin = tabs.pins.get(key).cloned();
+            // It ended while a cancel was settling; the note stays for the status check.
+            if let (None, Some(&ended)) = (&pin, tabs.ended.get(key)) {
+                return Err(CoreError::Invalid(ended_words(ended).into()));
+            }
+            pin
         };
         let Some(pin) = pin else {
             return Err(CoreError::Invalid(
                 "This tab has no open transaction.".into(),
             ));
         };
+        if pin.provisional.load(Ordering::SeqCst) {
+            return Err(CoreError::Invalid(RUNNING.into()));
+        }
         let Ok(mut slot) = Arc::clone(&pin.conn).try_lock_owned() else {
             return Err(CoreError::Invalid(BUSY.into()));
         };
@@ -829,7 +1066,7 @@ impl PgHandle {
                 } else {
                     TxState::Aborted
                 };
-                self.park(key, &pin, slot, conn, state, true);
+                self.park(key, &pin, slot, conn, state);
                 Err(sent.err().map_or_else(
                     || CoreError::Other("the transaction is still open".into()),
                     |e| map_pg_error(&e),
@@ -844,6 +1081,9 @@ impl PgHandle {
                     // be rolled back anyway, which losing the session did.
                     (_, Ok(())) | (false, Err(_)) => Ok(TabTx::default()),
                     (true, Err(e)) if is_connection_lost(&e) => {
+                        // Remembered for the tab's status check and its next run, so that
+                        // neither falls back on "nothing was committed".
+                        self.tabs().lost.insert(key.to_string(), true);
                         Err(CoreError::NotConnected(COMMIT_UNKNOWN.into()))
                     }
                     (true, Err(e)) => Err(map_pg_error(&e)),
@@ -852,16 +1092,42 @@ impl PgHandle {
         }
     }
 
+    /// Releases what is held for tabs that no longer exist: every key not in `live`. The
+    /// webview calls this with the tabs it has when it starts, because a tab's own release
+    /// can go missing (the webview was reloaded or crashed while the tab was open, and the
+    /// tab was not restored). Returns how many keys were let go.
+    pub fn tab_sweep(&self, live: &std::collections::HashSet<String>) -> usize {
+        let gone: Vec<String> = {
+            let tabs = self.tabs();
+            tabs.pins
+                .keys()
+                .chain(tabs.lost.keys())
+                .chain(tabs.ended.keys())
+                .filter(|k| !live.contains(*k))
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        for key in &gone {
+            self.tab_release(key);
+        }
+        gone.len()
+    }
+
     /// The tab is closing, switching connection, or acknowledging a lost transaction: whatever
     /// it kept is let go. An open transaction is rolled back by the session reset.
     pub fn tab_release(&self, key: &str) {
         let pin = {
             let mut tabs = self.tabs();
             tabs.lost.remove(key);
+            tabs.ended.remove(key);
             tabs.pins.remove(key)
         };
         let Some(pin) = pin else { return };
-        // Busy (a statement is running): that run finds the pin gone and releases the session.
+        // Busy (a statement is running, the tab's first included, or a cancel is settling):
+        // whoever has the session out finds the pin gone when it is done, and lets the
+        // session go through the reset or closes it instead of keeping it.
         if let Ok(mut slot) = pin.conn.try_lock()
             && let Some(conn) = slot.take()
         {

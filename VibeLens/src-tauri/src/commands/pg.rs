@@ -166,6 +166,14 @@ pub fn pg_tab_release(
         .pg_tab_release(&profile_id, database.as_deref(), &key);
 }
 
+/// The webview has just started (or been reloaded) and these are the tabs it has: whatever a
+/// connection still holds for any other tab is released. A tab that was open before a reload
+/// and was not restored can no longer release its session itself.
+#[tauri::command]
+pub fn pg_tabs_sweep(state: State<'_, AppState>, keys: Vec<String>) -> usize {
+    state.connections.pg_tabs_sweep(&keys)
+}
+
 /// Streams results over `on_event`. Returns the query id immediately (use with `pg_cancel`).
 /// Prod write-guard: on `environment = prod`, writes/DDL/unparseable SQL need `confirmed = true`
 /// (UI shows a typed-confirmation dialog and resends).
@@ -185,22 +193,13 @@ pub async fn pg_execute(
     let profile = state.profiles.get(&profile_id).map_err(err)?;
     let opts = options.unwrap_or_default();
     let tab = tab.map(PgTab::from);
-    // The guard sees the user's text and nothing else: the BEGIN a manual-commit tab opens is
-    // sent by the engine and is never part of `sql`. A COMMIT typed into a tab that holds a
-    // transaction is a write here even though the classifier calls it session control.
-    if profile.environment == Environment::Prod
-        && !confirmed.unwrap_or(false)
-        && let Some(reason) = prod_guard_reason(&sql, opts.read_only).or_else(|| {
-            let t = tab.as_ref()?;
-            // Asked of the engine, not taken from the webview: does this tab hold a transaction?
-            let held = state
-                .connections
-                .pg_tab_status(&profile_id, database.as_deref(), &t.key)
-                .state;
-            let holds = matches!(held, TxState::Open | TxState::Aborted);
-            vibelens_core::pg::commit_guard_reason(&sql, t, holds)
-        })
-    {
+    if let Some(reason) = pg_run_guard(
+        profile.environment == Environment::Prod,
+        confirmed.unwrap_or(false),
+        &sql,
+        opts.read_only,
+        tab.as_ref(),
+    ) {
         return Err(ErrorPayload::new(
             "confirm_required",
             format!("Production write guard: {reason}"),
@@ -210,7 +209,16 @@ pub async fn pg_execute(
     let run = state.running_queries.start();
     let (query_id, cancel) = (run.id.clone(), run.cancel.clone());
 
-    let tx = super::stream::forward(&profile, &sql, on_event);
+    // Masking, and with it where the run goes: a run exempt from value masking is never sent
+    // to a session the tab keeps. Both are decided here, from the stored profile.
+    let holds = tab.as_ref().is_some_and(|t| {
+        let st = state
+            .connections
+            .pg_tab_status(&profile_id, database.as_deref(), &t.key);
+        st.busy || matches!(st.state, TxState::Open | TxState::Aborted)
+    });
+    let (masker, tab) = super::stream::pg_tab_masker(&profile, &sql, tab, holds);
+    let tx = super::stream::forward_masked(masker, on_event);
 
     // Connecting is part of the run: the query id goes back at once, so Cancel works while the
     // connection is still being opened, and a connection that was lost is dialed again there.
@@ -230,6 +238,27 @@ pub async fn pg_execute(
         connections.pg_execute_stream(run, cancel, tx).await;
     });
     Ok(query_id)
+}
+
+/// Why this run needs typed confirmation before it starts, or `None`. Only production
+/// connections ask, and only once (`confirmed`).
+///
+/// The guard sees the user's text and nothing else: the BEGIN a manual-commit tab opens is
+/// sent by the engine and is never part of `sql`. A COMMIT in a tab's run is a write here
+/// even though the classifier calls it session control: it is the statement that makes the
+/// tab's earlier writes permanent. That does not depend on what the tab holds right now,
+/// which could change before the run starts (see `commit_guard_reason`).
+pub(crate) fn pg_run_guard(
+    prod: bool,
+    confirmed: bool,
+    sql: &str,
+    read_only: bool,
+    tab: Option<&PgTab>,
+) -> Option<String> {
+    if !prod || confirmed {
+        return None;
+    }
+    prod_guard_reason(sql, read_only).or_else(|| vibelens_core::pg::commit_guard_reason(sql, tab?))
 }
 
 /// Why a statement on a prod connection needs typed confirmation, or `None` if it doesn't.
@@ -285,4 +314,46 @@ pub async fn pg_schema_metadata(
     h.schema_metadata(schema.as_deref(), max_tables.unwrap_or(2000))
         .await
         .map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tab(manual: bool, expect_open: bool, alongside: bool) -> PgTab {
+        PgTab {
+            key: "t".into(),
+            manual,
+            expect_open,
+            alongside,
+        }
+    }
+
+    /// What `pg_execute` asks before a run starts. There is no harness here that builds the
+    /// command's `State` and `Channel`, so the decision is a function of its own.
+    #[test]
+    fn a_commit_in_a_tab_run_on_production_needs_confirmation() {
+        let plain = tab(false, false, false);
+        // Whatever the tab says it holds: the engine may come to hold a transaction for it
+        // between this check and the run.
+        for t in [&plain, &tab(true, false, false), &tab(false, true, false)] {
+            let reason = pg_run_guard(true, false, "COMMIT", false, Some(t)).expect("guarded");
+            assert!(reason.contains("permanent"), "{reason}");
+            assert!(pg_run_guard(true, false, "select 1; end", false, Some(t)).is_some());
+        }
+        // Confirmed once, or not production: nothing to ask.
+        assert!(pg_run_guard(true, true, "COMMIT", false, Some(&plain)).is_none());
+        assert!(pg_run_guard(false, false, "COMMIT", false, Some(&plain)).is_none());
+        // Rolling back discards. A read needs nothing.
+        assert!(pg_run_guard(true, false, "ROLLBACK", false, Some(&plain)).is_none());
+        assert!(pg_run_guard(true, false, "SELECT 1", false, Some(&plain)).is_none());
+        // A run alongside has a session of its own; a run without a tab is not a tab's.
+        assert!(
+            pg_run_guard(true, false, "COMMIT", false, Some(&tab(false, false, true))).is_none()
+        );
+        assert!(pg_run_guard(true, false, "COMMIT", false, None).is_none());
+        // Writes are guarded as they always were, tab or not.
+        assert!(pg_run_guard(true, false, "UPDATE t SET n = 1", false, None).is_some());
+        assert!(pg_run_guard(true, false, "UPDATE t SET n = 1", false, Some(&plain)).is_some());
+    }
 }

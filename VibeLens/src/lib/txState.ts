@@ -20,13 +20,47 @@ export const holdsTransaction = (tx: TabTx): boolean => tx.state === "open" || t
  * stays until the user dismisses it, so a tab never carries on as if the transaction were still open.
  */
 export function reconcile(known: TabTx, reported: TabTx, endedByTab = false): TabTx {
-  if (reported.state === "lost") return { ...NO_TX, state: "lost" };
+  if (reported.state === "lost") return { ...NO_TX, state: "lost", ended: reported.ended ?? null };
   if (reported.state === "none") {
     if (known.state === "lost") return known;
-    if (holdsTransaction(known) && !endedByTab) return { ...NO_TX, state: "lost" };
+    // The engine says how the transaction ended (a cancel settled after the run had reported, or
+    // the script's own COMMIT went through before the cancel): that is not a loss.
+    if (reported.ended) return NO_TX;
+    if (holdsTransaction(known) && !endedByTab) {
+      // Gone while a statement or a cancel was still in flight on it: what that statement did is
+      // not known here, so "nothing was committed" cannot be said.
+      return { ...NO_TX, state: "lost", ended: known.busy ? "unknown" : null };
+    }
     return NO_TX;
   }
-  return reported;
+  // `ended` belongs to the report it came with (see `endedNotice`), not to the state that is kept.
+  return { state: reported.state, sinceMs: reported.sinceMs, busy: reported.busy };
+}
+
+export interface TxNotice {
+  title: string;
+  detail: string;
+  tone: "info" | "error";
+}
+
+/**
+ * What to tell the user when the engine reports how the tab's transaction ended in a run that was
+ * cancelled, or `null`. Only for a tab that had a transaction: the report is about that one.
+ */
+export function endedNotice(known: TabTx, reported: TabTx): TxNotice | null {
+  if (!holdsTransaction(known) || reported.state === "lost") return null;
+  switch (reported.ended) {
+    case "committed":
+      return { title: "The transaction was committed", detail: "COMMIT had completed before the run was cancelled. Everything in the transaction up to it is permanent.", tone: "info" };
+    case "rolledBack":
+      return { title: "The transaction was rolled back", detail: "ROLLBACK had completed before the run was cancelled. Nothing in the transaction was committed.", tone: "info" };
+    case "commitUnknown":
+      return { title: "The commit may or may not have gone through", detail: "The run was cancelled while COMMIT was still waiting for the server. Check the data before you repeat the work.", tone: "error" };
+    case "unknown":
+      return { title: "The transaction is no longer open", detail: "It ended while the run was being cancelled, and the server did not say how. Check the data before you repeat the work.", tone: "error" };
+    default:
+      return null;
+  }
 }
 
 /** Sent with every run of a PostgreSQL SQL tab (`PgTab` in the engine). */
@@ -48,13 +82,23 @@ export function txBadge(tx: TabTx): TxBadge | null {
     case "aborted":
       return { label: "Transaction failed", tone: "aborted", title: "A statement in this tab's transaction failed. The server refuses everything until the transaction is rolled back." };
     case "lost":
-      return { label: "Transaction lost", tone: "lost", title: "The connection was lost while this tab had an open transaction. Nothing in it was committed." };
+      return { label: "Transaction lost", tone: "lost", title: lostMessage(tx) };
     default:
       return null;
   }
 }
 
 export const LOST_MESSAGE = "The connection was lost while this tab had an open transaction. The transaction is gone and nothing in it was committed. Run the statements again to redo the work.";
+/** The engine's words when a COMMIT was in flight as the session went (`COMMIT_UNKNOWN` in `pg/session.rs`). */
+export const COMMIT_UNKNOWN_MESSAGE = "The connection was lost while the transaction was being committed. It may or may not have been committed; check the data before you repeat the work.";
+const LOST_UNKNOWN_MESSAGE = "The connection was lost while a statement was still running in this tab's transaction. The transaction is gone. If that statement was a COMMIT it may have gone through; check the data before you repeat the work.";
+
+/** What the tab says about a lost transaction: never "nothing was committed" when a COMMIT may have gone through. */
+export function lostMessage(tx: TabTx): string {
+  if (tx.ended === "commitUnknown") return COMMIT_UNKNOWN_MESSAGE;
+  if (tx.ended === "unknown") return LOST_UNKNOWN_MESSAGE;
+  return LOST_MESSAGE;
+}
 
 /** Why manual commit cannot be chosen for this connection, or `null` when it can. */
 export function manualCommitUnavailable(

@@ -937,6 +937,15 @@ impl ConnectionManager {
         }
     }
 
+    /// The SQL tabs that exist are `live`: whatever any open PostgreSQL connection still
+    /// holds for another tab key is released (see [`PgHandle::tab_sweep`]). Never connects.
+    pub fn pg_tabs_sweep(&self, live: &[String]) -> usize {
+        let live: std::collections::HashSet<String> = live.iter().cloned().collect();
+        let handles: Vec<Arc<PgHandle>> =
+            self.lock().pg.values().map(|e| e.handle.clone()).collect();
+        handles.iter().map(|h| h.tab_sweep(&live)).sum()
+    }
+
     /// `handle` is still the cached pool for `(profile, database)` but can no longer be used:
     /// it reported its route as gone, or its SSH tunnel has ended.
     fn pg_route_lost(

@@ -400,7 +400,19 @@ export interface TabTx {
   sinceMs: number | null;
   /** A statement, a cancel or a commit is in flight on the session. */
   busy: boolean;
+  /**
+   * How the transaction the tab held before ended, when that happened in a run that did not finish
+   * (it was cancelled, or its session was lost). Absent when there is nothing to add.
+   */
+  ended?: TxEnd | null;
 }
+
+/**
+ * `committed`: a COMMIT in the run completed. `rolledBack`: a ROLLBACK did. `commitUnknown`: a COMMIT
+ * was in flight when the run stopped and may or may not have gone through. `unknown`: the transaction
+ * is no longer open and the engine cannot say how it ended.
+ */
+export type TxEnd = "committed" | "rolledBack" | "commitUnknown" | "unknown";
 
 /** The SQL tab a PostgreSQL run comes from. */
 export interface PgTabArgs {

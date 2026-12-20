@@ -4,7 +4,7 @@ import { useState } from "react";
 import { AlertTriangle, Check, Undo2, X } from "lucide-react";
 import type { ErrorPayload } from "../../ipc/types";
 import type { TabTransaction } from "../../hooks/useTabTransaction";
-import { IDLE_WARN_CHOICES, LOST_MESSAGE, txBadge, type TxBadge } from "../../lib/txState";
+import { IDLE_WARN_CHOICES, lostMessage, txBadge, type TxBadge } from "../../lib/txState";
 import { useTxStore } from "../../store/useTxStore";
 import { cn } from "../../lib/cn";
 import { Button, ConfirmDialog } from "../ui";
@@ -104,7 +104,7 @@ export function TxBanner({ t }: { t: TabTransaction }) {
     return (
       <div role="alert" className="flex shrink-0 items-start gap-2 border-b border-danger/40 bg-danger/10 px-3 py-1.5 text-xs text-danger">
         <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-        <span className="selectable min-w-0 flex-1">{LOST_MESSAGE}</span>
+        <span className="selectable min-w-0 flex-1">{lostMessage(t.tx)}</span>
         <button type="button" onClick={t.dismissLost} aria-label="Dismiss" title="Dismiss" className="shrink-0 rounded p-0.5 hover:bg-danger/20">
           <X className="size-3.5" />
         </button>
