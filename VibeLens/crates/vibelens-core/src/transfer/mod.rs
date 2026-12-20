@@ -1,6 +1,8 @@
 //! Moving tabular data between results and files.
 //!
 //! * [`parquet_export`] — a result set, as the grid holds it, written as a Parquet file.
+//! * [`source`] — a CSV or Parquet file picked for import, read as rows of text values
+//!   (the load itself is the engine's: `pg::PgHandle::import_file`).
 //!
 //! Parquet needs Arrow, which only the `iceberg` feature brings in (through `datafusion`).
 //! Without it [`PARQUET_SUPPORTED`] is `false` and the UI hides the option.
@@ -10,6 +12,14 @@ use crate::model::{Cell, ColumnMeta};
 
 #[cfg(feature = "iceberg")]
 mod parquet_export;
+#[cfg(feature = "iceberg")]
+mod parquet_source;
+pub mod source;
+
+pub use source::{
+    CsvOptions, FileFormat, Inspection, MAX_IMPORT_COLUMNS, MAX_IMPORT_FILE_BYTES, MAX_IMPORT_ROWS,
+    PREVIEW_ROWS, SourceColumn, TextRow, format_of, inspect, read_rows,
+};
 
 /// Whether this build can write Parquet (the `iceberg` feature is on).
 pub const PARQUET_SUPPORTED: bool = cfg!(feature = "iceberg");

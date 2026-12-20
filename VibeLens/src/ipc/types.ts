@@ -720,6 +720,58 @@ export interface AppInfo {
   parquetExport?: boolean;
 }
 
+/** A file picked for import. The path stays in Rust; the webview holds only this token. */
+export interface PickedImportFile {
+  token: string;
+  name: string;
+}
+
+export interface ImportCsvOptions {
+  /** `,` `;` tab or `|`; null lets Rust detect it from the first line. */
+  delimiter: string | null;
+  /** The first record holds the column names. */
+  header: boolean;
+}
+
+export interface ImportSourceColumn {
+  name: string;
+  /** The PostgreSQL type a new table would give this column. */
+  pgType: string;
+  nulls: number;
+}
+
+/** What a picked file holds. Values are text as PostgreSQL reads them; null is NULL. */
+export interface ImportInspection {
+  format: "csv" | "parquet";
+  columns: ImportSourceColumn[];
+  preview: (string | null)[][];
+  rows: number;
+  bytes: number;
+  delimiter: string | null;
+  header: boolean;
+}
+
+export interface ImportPlan {
+  schema: string;
+  table: string;
+  /** Set to create the table first, in the same transaction. */
+  create: { name: string; pgType: string }[] | null;
+  /** `source` is the index of the column in the file. */
+  columns: { source: number; target: string }[];
+  batchRows: number | null;
+}
+
+/** The statements an import runs, exactly as they are sent. */
+export interface ImportSql {
+  create: string | null;
+  copy: string;
+}
+
+export type ImportEvent =
+  | { type: "progress"; rows: number }
+  | { type: "finished"; rows: number; elapsedMs: number }
+  | { type: "failed"; error: ErrorPayload };
+
 /** One column of a Parquet export, as it was written. */
 export interface ParquetExportedColumn {
   name: string;

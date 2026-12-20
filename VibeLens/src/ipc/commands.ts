@@ -115,6 +115,40 @@ export const api = {
     });
   },
   pgCancel: (queryId: string) => invoke<void>("pg_cancel", { queryId }),
+
+  // import a CSV or Parquet file into a table
+  /** Native Open dialog; null if cancelled. The path stays in Rust. */
+  dataImportPick: () => invoke<T.PickedImportFile | null>("data_import_pick"),
+  /** Reads the whole file once: columns, inferred types, first rows, row count. */
+  dataImportInspect: (token: string, csv: T.ImportCsvOptions | null) => invoke<T.ImportInspection>("data_import_inspect", { token, csv }),
+  /** The SQL an import would run (validated in Rust), for review. Runs nothing. */
+  pgImportSql: (plan: T.ImportPlan) => invoke<T.ImportSql>("pg_import_sql", { plan }),
+  /**
+   * Loads the file in one transaction; resolves with the run id (cancel with pgCancel). Rejects with
+   * "confirm_required" on a production connection unless `confirmed`, like any other write.
+   */
+  pgImportRun: (args: {
+    profileId: string;
+    database: string | null;
+    token: string;
+    csv: T.ImportCsvOptions | null;
+    plan: T.ImportPlan;
+    confirmed?: boolean;
+    onEvent: (ev: T.ImportEvent) => void;
+  }) => {
+    const ch = new Channel<T.ImportEvent>();
+    ch.onmessage = args.onEvent;
+    return invoke<string>("pg_import_run", {
+      profileId: args.profileId,
+      database: args.database,
+      token: args.token,
+      csv: args.csv,
+      plan: args.plan,
+      readOnly: false,
+      confirmed: args.confirmed ?? false,
+      onEvent: ch,
+    });
+  },
   /** Tables + columns + indexes + FKs for a database (optionally one schema). Cache it: see lib/schemaCache.ts. */
   pgSchemaMetadata: (profileId: string, database: string | null, schema?: string | null, maxTables?: number) =>
     invoke<T.SchemaMetadata>("pg_schema_metadata", { profileId, database, schema: schema ?? null, maxTables: maxTables ?? null }),

@@ -25,6 +25,7 @@ mod codec;
 mod connect;
 mod error;
 mod exec;
+mod import;
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -42,6 +43,10 @@ use connect::{Object, PgManager, Pool, Shared};
 use error::{map_pg_error, map_pool_error};
 
 pub use codec::numeric_to_string;
+pub use import::{
+    DEFAULT_BATCH_ROWS, ImportColumn, ImportPlan, ImportSql, NewColumn, RowBatches, allowed_type,
+    import_guard, import_sql,
+};
 
 /// Checks a capitec/pg-proxy health listener: `GET <health_url>/ready` must answer 200.
 /// 503 means the proxy runs but its database backend is unhealthy.

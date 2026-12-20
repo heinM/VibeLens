@@ -855,14 +855,14 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
 /// task aborted), the connection may be mid-statement or inside a transaction the script opened.
 /// Dropping the guard then takes the connection out of the pool for good and, best effort, asks
 /// the server to cancel whatever it is still running.
-struct PooledConn {
+pub(super) struct PooledConn {
     obj: Option<Object>,
     shared: Arc<Shared>,
-    token: CancelToken,
+    pub(super) token: CancelToken,
 }
 
 impl PooledConn {
-    fn new(obj: Object, shared: Arc<Shared>) -> Self {
+    pub(super) fn new(obj: Object, shared: Arc<Shared>) -> Self {
         let token = obj.cancel_token();
         Self {
             obj: Some(obj),
@@ -871,7 +871,7 @@ impl PooledConn {
         }
     }
 
-    fn client(&self) -> Option<&Client> {
+    pub(super) fn client(&self) -> Option<&Client> {
         self.obj.as_ref().map(|o| &o.client)
     }
 
@@ -879,7 +879,7 @@ impl PooledConn {
     /// The reset runs in the background, so it adds nothing to the caller's latency; the next
     /// checkout waits for it only if it arrives sooner. Advisory locks, temp tables and `SET`s
     /// are released now rather than whenever the connection is next used.
-    fn release(mut self) {
+    pub(super) fn release(mut self) {
         let Some(mut obj) = self.obj.take() else {
             return;
         };
@@ -902,7 +902,7 @@ impl PooledConn {
     }
 
     /// Removes the connection from the pool and closes it.
-    fn discard(mut self) {
+    pub(super) fn discard(mut self) {
         if let Some(obj) = self.obj.take() {
             drop(Object::take(obj));
         }
@@ -924,7 +924,7 @@ impl PooledConn {
     }
 
     /// Best-effort `ROLLBACK`; `true` when the session is known to be idle afterwards.
-    async fn rollback(&self) -> bool {
+    pub(super) async fn rollback(&self) -> bool {
         match self.client() {
             Some(c) => rollback(c).await,
             None => false,
