@@ -162,6 +162,11 @@ pub enum QueryEvent {
         cost_usd_estimate: Option<f64>,
         engine_query_id: Option<String>,
     },
+    /// Where the SQL tab's session stands after a run (PostgreSQL tab runs only): whether it
+    /// holds a transaction that is still open. Sent just before the terminal event.
+    Transaction {
+        status: TabTx,
+    },
     /// Something the user should know that is not an error, in plain words (PostgreSQL: "The
     /// connection was lost and re-opened."). Carries no result data; other engines never send it.
     Notice {
@@ -174,6 +179,31 @@ pub enum QueryEvent {
         statement_index: Option<usize>,
         error: ErrorPayload,
     },
+}
+
+/// The transaction a SQL tab's kept session is in.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TxState {
+    /// No transaction is open; the tab keeps no session.
+    #[default]
+    None,
+    Open,
+    /// A statement in the transaction failed: everything is refused until it is rolled back.
+    Aborted,
+    /// The session holding the transaction was lost. Nothing in it was committed.
+    Lost,
+}
+
+/// What a SQL tab's session holds ([`QueryEvent::Transaction`], and the tab-status command).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TabTx {
+    pub state: TxState,
+    /// When the transaction was first seen open (milliseconds since the Unix epoch).
+    pub since_ms: Option<u64>,
+    /// A statement, a cancel or a commit is in flight on the session.
+    pub busy: bool,
 }
 
 /// Bounded, fully-materialised result (agent tools, tests).

@@ -19,12 +19,12 @@ use crate::error::{CoreError, ErrorPayload, Result};
 use crate::model::*;
 
 /// `progress` value meaning "no statement started yet".
-const NO_STATEMENT: usize = usize::MAX;
-const TX_CLEAN: u8 = 0;
+pub(super) const NO_STATEMENT: usize = usize::MAX;
+pub(super) const TX_CLEAN: u8 = 0;
 /// A multi-command string ran through the simple protocol; we cannot tell what it left behind.
-const TX_MAYBE: u8 = 1;
+pub(super) const TX_MAYBE: u8 = 1;
 /// The script issued its own `BEGIN` and has not ended it.
-const TX_OPEN: u8 = 2;
+pub(super) const TX_OPEN: u8 = 2;
 
 /// How a run ended (the terminal event is sent by the caller).
 pub(super) enum End {
@@ -52,7 +52,7 @@ fn lost_mid_statement(e: &tokio_postgres::Error) -> CoreError {
     ))
 }
 
-enum Outcome {
+pub(super) enum Outcome {
     Done,
     Failed {
         statement_index: Option<usize>,
@@ -292,7 +292,7 @@ fn counts_rows(tag: &str) -> bool {
 }
 
 /// Statements that would end or reconfigure the transaction we use to enforce read-only mode.
-fn is_tx_control(sql: &str) -> bool {
+pub(super) fn is_tx_control(sql: &str) -> bool {
     let w = leading_words(&normalise(sql), 3);
     let first = w.first().map(String::as_str).unwrap_or("");
     let second = w.get(1).map(String::as_str).unwrap_or("");
@@ -308,7 +308,7 @@ fn is_tx_control(sql: &str) -> bool {
 }
 
 /// Does this statement (run in autocommit) open or close an explicit transaction?
-fn tx_effect(sql: &str) -> Option<u8> {
+pub(super) fn tx_effect(sql: &str) -> Option<u8> {
     let w = leading_words(&normalise(sql), 5);
     // `COMMIT [WORK | TRANSACTION] AND CHAIN` and `ROLLBACK [WORK | TRANSACTION] TO ...`.
     let mut rest = w.iter().skip(1).map(String::as_str);
@@ -664,19 +664,32 @@ fn not_run_after_truncation(truncated: usize, total: usize, max_rows: usize) -> 
 }
 
 /// Everything `run_script` needs besides the connection and the statements.
-struct ScriptCtx<'a> {
-    opts: &'a ExecOptions,
-    timeout_ms: Option<u64>,
-    tx: &'a mpsc::Sender<QueryEvent>,
-    progress: &'a AtomicUsize,
-    txstate: &'a AtomicU8,
+pub(super) struct ScriptCtx<'a> {
+    pub opts: &'a ExecOptions,
+    pub timeout_ms: Option<u64>,
+    pub tx: &'a mpsc::Sender<QueryEvent>,
+    pub progress: &'a AtomicUsize,
+    pub txstate: &'a AtomicU8,
     /// Refuse transaction-control statements by their text (always `true` outside tests).
-    lexical_tx_control: bool,
+    pub lexical_tx_control: bool,
     /// The endpoint refuses `BEGIN`/`COMMIT`/`ROLLBACK` (pg-proxy shunt mode).
-    no_transactions: bool,
+    pub no_transactions: bool,
+    /// Open a transaction after the setup and before the first statement (a tab in manual
+    /// commit mode whose session has none open). Never set for read-only runs.
+    pub begin: bool,
+    /// A transaction left open when the script ends is the caller's to keep (a tab's session,
+    /// see `session`), not an error to roll back.
+    pub keep_tx: bool,
+    /// The session is in an aborted transaction, which refuses the setup like everything else
+    /// but `ROLLBACK`. The timeout a previous run set on this kept session still applies.
+    pub skip_setup: bool,
 }
 
-async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>) -> Outcome {
+pub(super) async fn run_script(
+    client: &Client,
+    statements: &[String],
+    ctx: &ScriptCtx<'_>,
+) -> Outcome {
     let ScriptCtx {
         opts,
         timeout_ms,
@@ -685,6 +698,9 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
         txstate,
         lexical_tx_control,
         no_transactions,
+        begin,
+        keep_tx,
+        skip_setup,
     } = *ctx;
     let fail = |statement_index: Option<usize>, error: CoreError| Outcome::Failed {
         statement_index,
@@ -745,7 +761,7 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
             }
             Ok(Err(e)) => return setup_failed(&e),
         }
-    } else {
+    } else if !skip_setup {
         // `SET ... = DEFAULT` rather than `RESET ...`: same effect, but pg-proxy skips `SET`
         // statements while it would send a `RESET` to its LLM analysis on every run.
         let setup = timeout_ms.map_or_else(
@@ -756,6 +772,14 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
             Ok(Ok(())) => {}
             Ok(Err(e)) => return setup_failed(&e),
             Err(_) => return silent(),
+        }
+        if begin {
+            // Still not the user's statement: a session that dies here is replaced.
+            match tokio::time::timeout(LIVENESS_TIMEOUT, client.batch_execute("BEGIN")).await {
+                Ok(Ok(())) => txstate.store(TX_OPEN, Ordering::SeqCst),
+                Ok(Err(e)) => return setup_failed(&e),
+                Err(_) => return silent(),
+            }
         }
     }
 
@@ -860,6 +884,9 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
         }
         return Outcome::Done;
     }
+    if keep_tx {
+        return Outcome::Done;
+    }
     match txstate.load(Ordering::SeqCst) {
         TX_OPEN => fail(
             None,
@@ -922,6 +949,10 @@ impl PooledConn {
                         Ok(()) => obj.reset_done = true,
                         Err(e) => {
                             tracing::debug!(error = %e, "discarding pooled connection");
+                            if obj.client.is_closed() {
+                                // Lost, not merely refused: the next run says so.
+                                shared.reopened.store(true, Ordering::SeqCst);
+                            }
                             drop(Object::take(obj));
                         }
                     }
@@ -1045,6 +1076,9 @@ impl PgHandle {
                 txstate: &txstate,
                 lexical_tx_control,
                 no_transactions,
+                begin: false,
+                keep_tx: false,
+                skip_setup: false,
             };
             let outcome = {
                 let Some(client) = conn.client() else {
@@ -1138,7 +1172,10 @@ impl PgHandle {
                     // reset on the next checkout is the backstop for what this cannot see.
                     // The session died under the statement: the others in the pool that have not
                     // answered since are suspect too.
-                    if conn.client().is_none_or(Client::is_closed) {
+                    // (The driver may not have noticed yet; the error already says so.)
+                    if matches!(error, CoreError::NotConnected(_))
+                        || conn.client().is_none_or(Client::is_closed)
+                    {
                         self.shared.mark_lost();
                         conn.discard();
                         return End::Failed {
@@ -1228,6 +1265,7 @@ impl PgHandle {
     /// `Some(error)` means no session could be obtained, **nothing was sent to the server** and
     /// no terminal event was emitted, so the same script may be run on a freshly dialed handle.
     /// `announce` sends `Started` (off for that second attempt).
+    #[allow(clippy::too_many_arguments)]
     pub async fn execute_stream_unsent(
         &self,
         query_id: String,
@@ -1236,6 +1274,7 @@ impl PgHandle {
         cancel: &CancellationToken,
         tx: &mpsc::Sender<QueryEvent>,
         announce: bool,
+        tab: Option<&super::PgTab>,
     ) -> Option<CoreError> {
         let statements = split_script(sql);
         if announce
@@ -1250,7 +1289,11 @@ impl PgHandle {
             return None;
         }
         let t0 = Instant::now();
-        let terminal = match self.run(&statements, opts, cancel, tx).await {
+        let end = match tab {
+            Some(tab) => self.run_tab(&statements, opts, cancel, tx, tab).await,
+            None => self.run(&statements, opts, cancel, tx).await,
+        };
+        let terminal = match end {
             End::Finished => QueryEvent::Finished {
                 elapsed_ms: elapsed_ms(t0),
             },

@@ -2,6 +2,7 @@ use tauri::State;
 use tauri::ipc::Channel;
 use vibelens_core::connections::PgRun;
 use vibelens_core::model::*;
+use vibelens_core::pg::PgTab;
 use vibelens_core::sql::StatementClass;
 use vibelens_core::{CoreError, ErrorPayload};
 
@@ -79,9 +80,94 @@ pub async fn pg_describe_table(
     h.describe_table(&schema, &table).await.map_err(err)
 }
 
+/// The SQL tab a run comes from (see [`PgTab`]).
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabArgs {
+    key: String,
+    manual: bool,
+    expect_open: bool,
+}
+
+impl From<TabArgs> for PgTab {
+    fn from(t: TabArgs) -> Self {
+        PgTab {
+            key: t.key,
+            manual: t.manual,
+            expect_open: t.expect_open,
+        }
+    }
+}
+
+/// What the SQL tab `key` holds on this connection: an open or aborted transaction, one that
+/// was lost with its session, or nothing. Never opens a connection.
+#[tauri::command]
+pub fn pg_tab_status(
+    state: State<'_, AppState>,
+    profile_id: String,
+    database: Option<String>,
+    key: String,
+) -> TabTx {
+    state
+        .connections
+        .pg_tab_status(&profile_id, database.as_deref(), &key)
+}
+
+/// Commits (`commit = true`) or rolls back the transaction the SQL tab `key` has open. On a
+/// production connection a commit is a write and needs `confirmed = true`; a rollback discards
+/// and needs nothing.
+#[tauri::command]
+pub async fn pg_tab_end(
+    state: State<'_, AppState>,
+    profile_id: String,
+    database: Option<String>,
+    key: String,
+    commit: bool,
+    confirmed: Option<bool>,
+) -> CmdResult<TabTx> {
+    let profile = state.profiles.get(&profile_id).map_err(err)?;
+    if commit && profile.environment == Environment::Prod && !confirmed.unwrap_or(false) {
+        return Err(ErrorPayload::new(
+            "confirm_required",
+            format!(
+                "Production write guard: {}",
+                vibelens_core::pg::COMMIT_GUARD
+            ),
+        ));
+    }
+    state
+        .connections
+        .pg_tab_end(&profile_id, database.as_deref(), &key, commit)
+        .await
+        .map_err(|e| {
+            // A commit can fail with a constraint message that quotes row values.
+            if profile.pii_masking.is_masked() {
+                err(vibelens_core::masking::scrub_error(e))
+            } else {
+                err(e)
+            }
+        })
+}
+
+/// The SQL tab `key` is closing or moving to another connection: the session it kept, if any,
+/// is released, which rolls an open transaction back.
+#[tauri::command]
+pub fn pg_tab_release(
+    state: State<'_, AppState>,
+    profile_id: String,
+    database: Option<String>,
+    key: String,
+) {
+    state
+        .connections
+        .pg_tab_release(&profile_id, database.as_deref(), &key);
+}
+
 /// Streams results over `on_event`. Returns the query id immediately (use with `pg_cancel`).
 /// Prod write-guard: on `environment = prod`, writes/DDL/unparseable SQL need `confirmed = true`
 /// (UI shows a typed-confirmation dialog and resends).
+// One parameter per IPC argument.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn pg_execute(
     state: State<'_, AppState>,
@@ -90,13 +176,27 @@ pub async fn pg_execute(
     sql: String,
     options: Option<ExecOptions>,
     confirmed: Option<bool>,
+    tab: Option<TabArgs>,
     on_event: Channel<QueryEvent>,
 ) -> CmdResult<String> {
     let profile = state.profiles.get(&profile_id).map_err(err)?;
     let opts = options.unwrap_or_default();
+    let tab = tab.map(PgTab::from);
+    // The guard sees the user's text and nothing else: the BEGIN a manual-commit tab opens is
+    // sent by the engine and is never part of `sql`. A COMMIT typed into a tab that holds a
+    // transaction is a write here even though the classifier calls it session control.
     if profile.environment == Environment::Prod
         && !confirmed.unwrap_or(false)
-        && let Some(reason) = prod_guard_reason(&sql, opts.read_only)
+        && let Some(reason) = prod_guard_reason(&sql, opts.read_only).or_else(|| {
+            let t = tab.as_ref()?;
+            // Asked of the engine, not taken from the webview: does this tab hold a transaction?
+            let held = state
+                .connections
+                .pg_tab_status(&profile_id, database.as_deref(), &t.key)
+                .state;
+            let holds = matches!(held, TxState::Open | TxState::Aborted);
+            vibelens_core::pg::commit_guard_reason(&sql, t, holds)
+        })
     {
         return Err(ErrorPayload::new(
             "confirm_required",
@@ -122,6 +222,7 @@ pub async fn pg_execute(
             query_id: qid,
             sql: &sql,
             opts,
+            tab,
         };
         connections.pg_execute_stream(run, cancel, tx).await;
     });

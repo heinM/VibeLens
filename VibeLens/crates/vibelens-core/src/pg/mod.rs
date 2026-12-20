@@ -26,6 +26,7 @@ mod connect;
 mod error;
 mod exec;
 mod import;
+mod session;
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -48,6 +49,7 @@ pub use import::{
     DEFAULT_BATCH_ROWS, ImportColumn, ImportPlan, ImportSql, NewColumn, RowBatches, allowed_type,
     import_guard, import_sql,
 };
+pub use session::{COMMIT_GUARD, MANUAL_UNAVAILABLE, PgTab, commit_guard_reason, script_commits};
 
 /// Checks a capitec/pg-proxy health listener: `GET <health_url>/ready` must answer 200.
 /// 503 means the proxy runs but its database backend is unhealthy.
@@ -110,6 +112,11 @@ pub struct PgHandle {
     created: Instant,
     last_used_ms: AtomicU64,
     active: AtomicUsize,
+    /// Sessions kept by SQL tabs while they have a transaction open (see [`session`]).
+    tabs: std::sync::Mutex<session::TabSessions>,
+    /// For background work that must outlive the call that started it (a cancel on a kept
+    /// session).
+    me: std::sync::Weak<PgHandle>,
 }
 
 /// Marks the handle busy while an operation is in flight so the idle reaper never closes a
@@ -154,12 +161,14 @@ impl PgHandle {
             .runtime(Runtime::Tokio1)
             .build()
             .map_err(|e| CoreError::Other(format!("cannot build connection pool: {e}")))?;
-        let handle = Arc::new(PgHandle {
+        let handle = Arc::new_cyclic(|me| PgHandle {
             shared,
             pool,
             created: Instant::now(),
             last_used_ms: AtomicU64::new(0),
             active: AtomicUsize::new(0),
+            tabs: std::sync::Mutex::new(session::TabSessions::default()),
+            me: me.clone(),
         });
         handle.touch();
 
@@ -205,7 +214,8 @@ impl PgHandle {
 
     /// Seconds since the pool was last used (idle reaper). Always 0 while an operation runs.
     pub fn idle_secs(&self) -> u64 {
-        if self.active.load(Ordering::SeqCst) > 0 {
+        // A tab with an open transaction is using the connection even while nothing runs.
+        if self.active.load(Ordering::SeqCst) > 0 || self.kept_sessions() > 0 {
             return 0;
         }
         let now = self.elapsed_ms();
@@ -223,6 +233,11 @@ impl PgHandle {
         n
     }
 
+    /// Sessions kept by SQL tabs for an open transaction.
+    pub fn kept_sessions(&self) -> usize {
+        self.tabs.lock().unwrap_or_else(|e| e.into_inner()).count()
+    }
+
     /// Server sessions currently open (idle in the pool or in use).
     pub fn open_sessions(&self) -> usize {
         self.pool.status().size
@@ -237,6 +252,9 @@ impl PgHandle {
 
     /// Closes the pool; idle connections are dropped, and later calls fail with `NotConnected`.
     pub async fn close(&self) {
+        // Sessions kept by tabs are closed, which ends their transactions on the server; the
+        // tabs find out from their next status check or run.
+        self.tabs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pool.close();
     }
 

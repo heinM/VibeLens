@@ -14,6 +14,8 @@ import { WS_FILES_KEY } from "../../hooks/useWorkspaceFiles";
 import { Button, ConfirmDialog, IconButton } from "../ui";
 import { cn } from "../../lib/cn";
 import { ResultsPanel } from "../grid/ResultsPanel";
+import { useTabTransaction } from "../../hooks/useTabTransaction";
+import { TxBanner, TxControls } from "./TxControls";
 import { MOD } from "../ui/platform";
 import { layoutStorage, panelStyle } from "../layout/storage";
 import { consumeAutoRun, consumeAutoRunReadOnly } from "./autoRun";
@@ -47,6 +49,9 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
   const status = useConnectionStatus(tab.profileId);
   const connect = useConnect();
   const runner = useQueryRunner();
+  // PostgreSQL only: the commit mode and the transaction this tab's session holds. Keyed by the
+  // tab's own database value, the one its runs are sent with.
+  const txn = useTabTransaction(tab.id, profile, tab.database, runner.running);
   const updateTab = useWorkspaceStore((s) => s.updateTab);
   const saveTab = useWorkspaceStore((s) => s.saveTab);
   const syncTab = useWorkspaceStore((s) => s.syncTab);
@@ -122,11 +127,12 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
         sql,
         options: { readOnly: ro },
         confirmed: opts.confirmed,
+        ...txn.runArgs(),
       });
       if (err?.code === "confirm_required") setPending({ sql, message: err.message, readOnly: opts.readOnly });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [profile, status?.state, tab.database, isIce, readOnly, runner.run, connect.mutateAsync],
+    [profile, status?.state, tab.database, isIce, readOnly, runner.run, connect.mutateAsync, txn.runArgs],
   );
 
   // One run at a time: a repeated Cmd+Enter must not re-send a write or orphan the running query.
@@ -412,6 +418,7 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
           {readOnly ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
           <span className="hidden @[1040px]:inline">Read-only</span>
         </button>
+        <TxControls t={txn} isProd={isProd} profileName={profile?.name} onError={setLocalError} />
         <div className="ml-auto flex items-center gap-1">
           {aiEnabled && aiOff && (
             <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-muted" title={AI_OFF_HINT} aria-label={AI_OFF_HINT}>
@@ -443,6 +450,7 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
           </Button>
         </div>
       </div>
+      <TxBanner t={txn} />
       {menu && <DropdownMenu anchor={menu.anchor} items={menuItems} onClose={() => setMenu(null)} width={menu.kind === "run" ? 300 : 320} />}
 
       <div className="min-h-0 flex-1">

@@ -18,7 +18,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use vibelens_core::model::*;
-use vibelens_core::pg::{PgConnectParams, PgHandle};
+use vibelens_core::pg::{
+    MANUAL_UNAVAILABLE, PgConnectParams, PgHandle, PgTab, commit_guard_reason, script_commits,
+};
 use vibelens_core::ports::CredentialFn;
 use vibelens_core::{CoreError, ErrorPayload};
 
@@ -3309,4 +3311,681 @@ async fn cancel_returns_at_once_and_the_backend_is_cancelled_in_the_background()
         running, 0,
         "the server kept running the cancelled statement"
     );
+}
+
+// ---- tab sessions: manual commit, kept transactions ------------------------------------------
+
+fn tab(key: &str, manual: bool, expect_open: bool) -> PgTab {
+    PgTab {
+        key: key.into(),
+        manual,
+        expect_open,
+    }
+}
+
+/// A run as a SQL tab makes it. Returns every event (terminal last).
+async fn run_as(h: &PgHandle, t: &PgTab, sql: &str, opts: ExecOptions) -> Vec<QueryEvent> {
+    let (tx, mut rx) = mpsc::channel(8);
+    let cancel = CancellationToken::new();
+    let exec = async {
+        let unsent = h
+            .execute_stream_unsent("q".into(), sql, &opts, &cancel, &tx, true, Some(t))
+            .await;
+        assert!(unsent.is_none(), "{unsent:?}");
+        drop(tx);
+    };
+    let collect = async {
+        let mut v = Vec::new();
+        while let Some(e) = rx.recv().await {
+            v.push(e);
+        }
+        v
+    };
+    let ((), evs) = tokio::join!(exec, collect);
+    check_invariants(&evs);
+    evs
+}
+
+fn tx_state(evs: &[QueryEvent]) -> Option<TxState> {
+    evs.iter().rev().find_map(|e| match e {
+        QueryEvent::Transaction { status } => Some(status.state),
+        _ => None,
+    })
+}
+
+fn first_cell(evs: &[QueryEvent]) -> Value {
+    evs.iter()
+        .find_map(|e| match e {
+            QueryEvent::Rows { rows, .. } => rows.first().and_then(|r| r.first()).cloned(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no rows: {evs:?}"))
+}
+
+async fn count(d: &Dsn, table: &str) -> i64 {
+    raw(d)
+        .await
+        .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+        .await
+        .expect("count")
+        .get(0)
+}
+
+/// Waits until the tab's session is no longer busy (a cancel settles in the background).
+async fn settled(h: &PgHandle, key: &str) -> TabTx {
+    for _ in 0..100 {
+        let st = h.tab_status(key);
+        if !st.busy {
+            return st;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the tab session stayed busy");
+}
+
+#[tokio::test]
+async fn manual_commit_keeps_one_session_until_commit() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let t_name = fx.q("$S.t");
+    let h = connect(&d).await;
+    let t = tab("tab-1", true, false);
+    let o = ExecOptions::default;
+
+    let evs = run_as(&h, &t, &fx.q("INSERT INTO $S.t VALUES (1)"), o()).await;
+    assert_finished(&evs);
+    assert_eq!(tx_state(&evs), Some(TxState::Open));
+    assert_eq!(h.kept_sessions(), 1);
+    assert_eq!(
+        h.idle_secs(),
+        0,
+        "never idle-reaped under an open transaction"
+    );
+    assert_eq!(count(&d, &t_name).await, 0, "not committed yet");
+    let st = h.tab_status("tab-1");
+    assert_eq!((st.state, st.busy), (TxState::Open, false));
+    assert!(st.since_ms.is_some());
+
+    // Later runs are on the same session, inside the same transaction.
+    let t = tab("tab-1", true, true);
+    let pid1 = first_cell(&run_as(&h, &t, "SELECT pg_backend_pid()", o()).await);
+    let evs = run_as(&h, &t, &fx.q("SELECT count(*)::int4 FROM $S.t"), o()).await;
+    assert_eq!(first_cell(&evs), json!(1));
+    assert_eq!(tx_state(&evs), Some(TxState::Open));
+    let pid2 = first_cell(&run_as(&h, &t, "SELECT pg_backend_pid()", o()).await);
+    assert_eq!(pid1, pid2);
+    // Another tab on the same connection is another session and sees nothing uncommitted.
+    let other = run_as(
+        &h,
+        &tab("tab-2", false, false),
+        &fx.q("SELECT count(*)::int4 FROM $S.t"),
+        o(),
+    )
+    .await;
+    assert_eq!(first_cell(&other), json!(0));
+    assert_eq!(tx_state(&other), Some(TxState::None));
+
+    let st = h.tab_end("tab-1", true).await.expect("commit");
+    assert_eq!(st.state, TxState::None);
+    assert_eq!(count(&d, &t_name).await, 1);
+    assert_eq!(h.kept_sessions(), 0, "the session went back to the pool");
+    assert_eq!(h.tab_status("tab-1").state, TxState::None);
+    // Nothing is open any more, so there is nothing to commit twice.
+    assert!(h.tab_end("tab-1", true).await.is_err());
+}
+
+#[tokio::test]
+async fn manual_commit_rollback_and_tab_close_discard_the_work() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let t_name = fx.q("$S.t");
+    let h = connect_single(&d).await;
+    let o = ExecOptions::default;
+    let ins = fx.q("INSERT INTO $S.t VALUES (1)");
+
+    assert_eq!(
+        tx_state(&run_as(&h, &tab("a", true, false), &ins, o()).await),
+        Some(TxState::Open)
+    );
+    assert_eq!(
+        h.tab_end("a", false).await.expect("rollback").state,
+        TxState::None
+    );
+    assert_eq!(count(&d, &t_name).await, 0);
+
+    // Closing the tab releases the session; its reset rolls the transaction back, and the
+    // one session of this pool is usable by everyone else again.
+    assert_eq!(
+        tx_state(&run_as(&h, &tab("a", true, false), &ins, o()).await),
+        Some(TxState::Open)
+    );
+    h.tab_release("a");
+    assert_eq!(h.kept_sessions(), 0);
+    let evs = run(&h, &fx.q("SELECT count(*)::int4 FROM $S.t"), o()).await;
+    assert_eq!(first_cell(&evs), json!(0));
+
+    // A COMMIT the user types ends the transaction just the same.
+    assert_eq!(
+        tx_state(&run_as(&h, &tab("a", true, false), &ins, o()).await),
+        Some(TxState::Open)
+    );
+    let evs = run_as(&h, &tab("a", true, true), "COMMIT", o()).await;
+    assert_finished(&evs);
+    assert_eq!(tx_state(&evs), Some(TxState::None));
+    assert_eq!(h.kept_sessions(), 0);
+    assert_eq!(count(&d, &t_name).await, 1);
+}
+
+#[tokio::test]
+async fn a_failed_statement_leaves_the_transaction_aborted_until_rollback() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let h = connect(&d).await;
+    let o = ExecOptions::default;
+    let evs = run_as(
+        &h,
+        &tab("a", true, false),
+        &fx.q("INSERT INTO $S.t VALUES (1); SELECT 1/0"),
+        o(),
+    )
+    .await;
+    let (idx, err) = failed(&evs);
+    assert_eq!(idx, Some(1));
+    assert!(err.message.contains("division by zero"), "{err:?}");
+    assert_eq!(tx_state(&evs), Some(TxState::Aborted));
+    assert_eq!(h.tab_status("a").state, TxState::Aborted);
+
+    // Refused here, in plain words, instead of the server's "current transaction is aborted".
+    let evs = run_as(&h, &tab("a", true, true), "SELECT 1", o()).await;
+    let (_, err) = failed(&evs);
+    assert!(err.message.contains("rolled back"), "{err:?}");
+    assert_eq!(tx_state(&evs), Some(TxState::Aborted));
+    // It cannot be committed.
+    let err = h
+        .tab_end("a", true)
+        .await
+        .expect_err("commit of an aborted transaction");
+    assert!(err.to_string().contains("Roll it back"), "{err}");
+    assert_eq!(h.tab_status("a").state, TxState::Aborted);
+
+    assert_eq!(
+        h.tab_end("a", false).await.expect("rollback").state,
+        TxState::None
+    );
+    assert_eq!(count(&d, &fx.q("$S.t")).await, 0);
+    assert_eq!(h.kept_sessions(), 0);
+
+    // A typed ROLLBACK gets through an aborted transaction as well.
+    run_as(&h, &tab("a", true, false), "SELECT 1/0", o()).await;
+    let evs = run_as(&h, &tab("a", true, true), "ROLLBACK", o()).await;
+    assert_finished(&evs);
+    assert_eq!(tx_state(&evs), Some(TxState::None));
+}
+
+#[tokio::test]
+async fn auto_commit_keeps_the_session_while_the_users_own_begin_is_open() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let t_name = fx.q("$S.t");
+    let h = connect(&d).await;
+    let o = ExecOptions::default;
+    // Plain auto-commit keeps nothing.
+    let evs = run_as(
+        &h,
+        &tab("a", false, false),
+        &fx.q("INSERT INTO $S.t VALUES (0)"),
+        o(),
+    )
+    .await;
+    assert_eq!(tx_state(&evs), Some(TxState::None));
+    assert_eq!(h.kept_sessions(), 0);
+    assert_eq!(count(&d, &t_name).await, 1);
+
+    let evs = run_as(
+        &h,
+        &tab("a", false, false),
+        &fx.q("BEGIN; INSERT INTO $S.t VALUES (1)"),
+        o(),
+    )
+    .await;
+    assert_finished(&evs);
+    assert_eq!(tx_state(&evs), Some(TxState::Open));
+    assert_eq!(count(&d, &t_name).await, 1);
+    let evs = run_as(
+        &h,
+        &tab("a", false, true),
+        &fx.q("INSERT INTO $S.t VALUES (2); COMMIT"),
+        o(),
+    )
+    .await;
+    assert_finished(&evs);
+    assert_eq!(tx_state(&evs), Some(TxState::None));
+    assert_eq!(count(&d, &t_name).await, 3);
+    assert_eq!(h.kept_sessions(), 0);
+
+    // Without a tab (agent, tools) an unfinished BEGIN is still rolled back and reported.
+    let evs = run(&h, &fx.q("BEGIN; INSERT INTO $S.t VALUES (9)"), o()).await;
+    let (_, err) = failed(&evs);
+    assert!(err.message.contains("never ended it"), "{err:?}");
+    assert_eq!(count(&d, &t_name).await, 3);
+}
+
+#[tokio::test]
+async fn a_lost_session_means_a_lost_transaction_and_the_tab_is_told() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let t_name = fx.q("$S.t");
+    let h = connect(&d).await;
+    let o = ExecOptions::default;
+    let ins = fx.q("INSERT INTO $S.t VALUES (1)");
+    let kill = |pid: i64| {
+        let d = d.clone();
+        async move {
+            raw(&d)
+                .await
+                .execute("SELECT pg_terminate_backend($1)", &[&(pid as i32)])
+                .await
+                .expect("terminate");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+
+    // 1. Lost while the tab sat idle in its transaction; the status check finds it.
+    run_as(&h, &tab("a", true, false), &ins, o()).await;
+    let pid = first_cell(&run_as(&h, &tab("a", true, true), "SELECT pg_backend_pid()", o()).await);
+    kill(pid.as_i64().expect("pid")).await;
+    assert_eq!(h.tab_status("a").state, TxState::Lost);
+    assert_eq!(
+        h.tab_status("a").state,
+        TxState::Lost,
+        "stays lost until the tab is told"
+    );
+    // Even a run that does not claim an open transaction is refused once, never run silently.
+    let evs = run_as(&h, &tab("a", true, false), &ins, o()).await;
+    let (_, err) = failed(&evs);
+    assert_eq!(err.code, "not_connected");
+    assert!(
+        err.message.contains("nothing in it was committed"),
+        "{err:?}"
+    );
+    assert_eq!(tx_state(&evs), Some(TxState::Lost));
+    assert_eq!(count(&d, &t_name).await, 0);
+    assert_eq!(h.tab_status("a").state, TxState::None);
+
+    // 2. Lost and found by the next run itself.
+    run_as(&h, &tab("b", true, false), &ins, o()).await;
+    let pid = first_cell(&run_as(&h, &tab("b", true, true), "SELECT pg_backend_pid()", o()).await);
+    kill(pid.as_i64().expect("pid")).await;
+    let evs = run_as(&h, &tab("b", true, true), &ins, o()).await;
+    let (_, err) = failed(&evs);
+    assert!(
+        err.message.contains("nothing in it was committed"),
+        "{err:?}"
+    );
+    assert_eq!(tx_state(&evs), Some(TxState::Lost));
+    assert_eq!(h.kept_sessions(), 0);
+    // Commit and Rollback say the same instead of pretending.
+    run_as(&h, &tab("b", true, false), &ins, o()).await;
+    let pid = first_cell(&run_as(&h, &tab("b", true, true), "SELECT pg_backend_pid()", o()).await);
+    kill(pid.as_i64().expect("pid")).await;
+    let err = h
+        .tab_end("b", true)
+        .await
+        .expect_err("commit on a dead session");
+    assert!(
+        err.to_string().contains("nothing in it was committed"),
+        "{err}"
+    );
+
+    // 3. Lost in the middle of a statement.
+    run_as(&h, &tab("c", true, false), &ins, o()).await;
+    let pid = first_cell(&run_as(&h, &tab("c", true, true), "SELECT pg_backend_pid()", o()).await);
+    let killer = {
+        let d = d.clone();
+        let pid = pid.as_i64().expect("pid");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            raw(&d)
+                .await
+                .execute("SELECT pg_terminate_backend($1)", &[&(pid as i32)])
+                .await
+                .expect("terminate");
+        })
+    };
+    let evs = run_as(
+        &h,
+        &tab("c", true, true),
+        "SELECT /* lost mid tx */ pg_sleep(20)",
+        o(),
+    )
+    .await;
+    killer.await.expect("killer");
+    let (idx, err) = failed(&evs);
+    assert_eq!(idx, Some(0));
+    assert!(
+        err.message.contains("nothing in it was committed"),
+        "{err:?}"
+    );
+    assert_eq!(tx_state(&evs), Some(TxState::Lost));
+    assert_eq!(count(&d, &t_name).await, 0, "nothing was ever committed");
+
+    // 4. The whole connection was replaced: a tab that believes it has a transaction open is
+    //    refused on the new one.
+    let h2 = connect(&d).await;
+    let evs = run_as(&h2, &tab("a", true, true), &ins, o()).await;
+    let (_, err) = failed(&evs);
+    assert!(
+        err.message.contains("nothing in it was committed"),
+        "{err:?}"
+    );
+    assert_eq!(count(&d, &t_name).await, 0);
+    // After being told, the tab starts again from nothing.
+    let evs = run_as(&h2, &tab("a", true, false), &ins, o()).await;
+    assert_eq!(tx_state(&evs), Some(TxState::Open));
+    h2.tab_end("a", true).await.expect("commit");
+    assert_eq!(count(&d, &t_name).await, 1);
+}
+
+/// The network drops the kept session without closing it. The tab's next run cannot be moved
+/// to another session, and neither can a commit: both say the transaction is gone, promptly.
+#[tokio::test]
+async fn a_kept_session_on_a_silently_dead_socket_is_a_lost_transaction() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let relay = relay::Relay::start(format!("{}:{}", d.host, d.port)).await;
+    let h = connect_through(&d, &relay, 3).await;
+    let o = ExecOptions::default;
+    let ins = fx.q("INSERT INTO $S.t VALUES (1)");
+
+    assert_eq!(
+        tx_state(&run_as(&h, &tab("a", true, false), &ins, o()).await),
+        Some(TxState::Open)
+    );
+    relay.freeze_existing();
+    let t0 = Instant::now();
+    let evs = run_as(&h, &tab("a", true, true), &ins, o()).await;
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    let (_, err) = failed(&evs);
+    assert!(
+        err.message.contains("nothing in it was committed"),
+        "{err:?}"
+    );
+    assert_eq!(tx_state(&evs), Some(TxState::Lost));
+    assert_eq!(h.kept_sessions(), 0);
+
+    // The same for Commit: asked before anything is sent, so the answer is definite.
+    assert_eq!(
+        tx_state(&run_as(&h, &tab("b", true, false), &ins, o()).await),
+        Some(TxState::Open)
+    );
+    relay.freeze_existing();
+    let t0 = Instant::now();
+    let err = h
+        .tab_end("b", true)
+        .await
+        .expect_err("commit on a dead socket");
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    assert!(
+        err.to_string().contains("nothing in it was committed"),
+        "{err}"
+    );
+    assert_eq!(h.kept_sessions(), 0);
+    assert_eq!(count(&d, &fx.q("$S.t")).await, 0);
+    // The server has not heard that those sessions are gone and still holds their locks; end
+    // them for real so the fixture can be dropped.
+    relay.close();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+#[tokio::test]
+async fn closing_the_connection_ends_kept_transactions() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let h = connect(&d).await;
+    run_as(
+        &h,
+        &tab("a", true, false),
+        &fx.q("INSERT INTO $S.t VALUES (1)"),
+        ExecOptions::default(),
+    )
+    .await;
+    h.close().await;
+    assert_eq!(h.kept_sessions(), 0);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(count(&d, &fx.q("$S.t")).await, 0);
+    let idle_in_tx: i64 = raw(&d)
+        .await
+        .query_one(
+            &format!(
+                "SELECT count(*) FROM pg_stat_activity WHERE state LIKE 'idle in transaction%' AND query LIKE '%{}%'",
+                fx.schema
+            ),
+            &[],
+        )
+        .await
+        .expect("activity")
+        .get(0);
+    assert_eq!(idle_in_tx, 0);
+}
+
+#[tokio::test]
+async fn read_only_and_shunt_mode_never_keep_a_session() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let h = connect(&d).await;
+    let ro = || ExecOptions {
+        read_only: true,
+        ..ExecOptions::default()
+    };
+    // Read-only in manual mode: its own enforced read-only transaction, nothing to commit.
+    let evs = run_as(
+        &h,
+        &tab("a", true, false),
+        &fx.q("SELECT count(*) FROM $S.t"),
+        ro(),
+    )
+    .await;
+    assert_finished(&evs);
+    assert_eq!(h.kept_sessions(), 0);
+    let evs = run_as(
+        &h,
+        &tab("a", true, false),
+        &fx.q("INSERT INTO $S.t VALUES (1)"),
+        ro(),
+    )
+    .await;
+    let (_, err) = failed(&evs);
+    assert!(err.message.contains("read-only"), "{err:?}");
+    assert_eq!(h.kept_sessions(), 0);
+    // Transaction control stays refused in read-only mode, tab or not.
+    let evs = run_as(&h, &tab("a", true, false), "COMMIT", ro()).await;
+    assert_eq!(failed(&evs).1.code, "policy_denied");
+
+    // Inside an open read-write transaction read-only cannot be enforced, so it is refused.
+    run_as(
+        &h,
+        &tab("a", true, false),
+        &fx.q("INSERT INTO $S.t VALUES (1)"),
+        ExecOptions::default(),
+    )
+    .await;
+    let evs = run_as(
+        &h,
+        &tab("a", true, true),
+        &fx.q("SELECT count(*) FROM $S.t"),
+        ro(),
+    )
+    .await;
+    let (_, err) = failed(&evs);
+    assert!(
+        err.message.contains("read-only mode cannot be enforced"),
+        "{err:?}"
+    );
+    assert_eq!(
+        h.tab_status("a").state,
+        TxState::Open,
+        "the transaction is untouched"
+    );
+    h.tab_end("a", false).await.expect("rollback");
+
+    // A pg-proxy in shunt mode refuses BEGIN and COMMIT: manual commit says why, up front.
+    let mut p = params(&d, TlsMode::Require);
+    p.options.pgproxy = Some(PgProxyOptions {
+        mode: PgProxyMode::Shunt,
+        health_url: None,
+    });
+    let shunt = connect_with(&d, p).await;
+    assert!(!shunt.supports_manual_commit());
+    assert!(h.supports_manual_commit());
+    let evs = run_as(
+        &shunt,
+        &tab("a", true, false),
+        &fx.q("INSERT INTO $S.t VALUES (5)"),
+        ExecOptions::default(),
+    )
+    .await;
+    let (_, err) = failed(&evs);
+    assert_eq!(err.message, format!("invalid input: {MANUAL_UNAVAILABLE}"));
+    assert_eq!(
+        count(&d, &fx.q("$S.t")).await,
+        0,
+        "the statement was not run"
+    );
+    assert_eq!(shunt.kept_sessions(), 0);
+}
+
+#[tokio::test]
+async fn a_tab_with_an_open_transaction_runs_one_statement_at_a_time_and_cancel_keeps_it() {
+    let d = require_pg!();
+    let fx = Fixture::new(&d, "CREATE TABLE $S.t (n int)").await;
+    let h = connect(&d).await;
+    let o = ExecOptions::default;
+    run_as(
+        &h,
+        &tab("a", true, false),
+        &fx.q("INSERT INTO $S.t VALUES (1)"),
+        o(),
+    )
+    .await;
+
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    let task = {
+        let (h, cancel) = (h.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let t = tab("a", true, true);
+            h.execute_stream_unsent(
+                "q".into(),
+                "SELECT /* in tx */ pg_sleep(30)",
+                &ExecOptions::default(),
+                &cancel,
+                &tx,
+                true,
+                Some(&t),
+            )
+            .await
+        })
+    };
+    assert!(matches!(rx.recv().await, Some(QueryEvent::Started { .. })));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(h.tab_status("a").busy);
+
+    // A second run on the same tab is refused at once with the reason, not queued.
+    let t0 = Instant::now();
+    let evs = run_as(&h, &tab("a", true, true), "SELECT 1", o()).await;
+    let (_, err) = failed(&evs);
+    assert!(err.message.contains("one at a time"), "{err:?}");
+    assert!(t0.elapsed() < Duration::from_millis(200));
+
+    // Cancel returns at once and does not throw the transaction away.
+    let t0 = Instant::now();
+    cancel.cancel();
+    let mut last = None;
+    while let Some(e) = rx.recv().await {
+        last = Some(e);
+    }
+    assert!(
+        t0.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        t0.elapsed()
+    );
+    task.await.expect("join");
+    match last {
+        Some(QueryEvent::Failed { error, .. }) => assert_eq!(error.code, "cancelled"),
+        other => panic!("expected Failed(cancelled), got {other:?}"),
+    }
+    // The cancelled statement aborted the transaction; the session is still the tab's.
+    let st = settled(&h, "a").await;
+    assert_eq!(st.state, TxState::Aborted);
+    assert_eq!(h.kept_sessions(), 1);
+    h.tab_end("a", false).await.expect("rollback");
+    assert_eq!(h.kept_sessions(), 0);
+    assert_eq!(count(&d, &fx.q("$S.t")).await, 0);
+}
+
+#[tokio::test]
+async fn a_commit_that_fails_on_the_server_says_the_work_was_rolled_back() {
+    let d = require_pg!();
+    let fx = Fixture::new(
+        &d,
+        "CREATE TABLE $S.t (n int UNIQUE DEFERRABLE INITIALLY DEFERRED)",
+    )
+    .await;
+    let h = connect(&d).await;
+    let evs = run_as(
+        &h,
+        &tab("a", true, false),
+        &fx.q("INSERT INTO $S.t VALUES (1); INSERT INTO $S.t VALUES (1)"),
+        ExecOptions::default(),
+    )
+    .await;
+    assert_finished(&evs);
+    let err = h.tab_end("a", true).await.expect_err("deferred constraint");
+    let msg = err.to_string();
+    assert!(msg.contains("duplicate key"), "{msg}");
+    assert!(msg.contains("nothing in it was committed"), "{msg}");
+    assert_eq!(h.kept_sessions(), 0);
+    assert_eq!(h.tab_status("a").state, TxState::None);
+    assert_eq!(count(&d, &fx.q("$S.t")).await, 0);
+}
+
+#[test]
+fn a_script_that_commits_is_recognised_as_the_server_reads_it() {
+    for s in [
+        "COMMIT",
+        "select 1; commit;",
+        "END",
+        "/* x */ CoMmIt",
+        "--c\rCOMMIT",
+        "insert into t values (1);\nEND;",
+    ] {
+        assert!(script_commits(s), "{s:?}");
+    }
+    for s in [
+        "SELECT 'COMMIT'",
+        "ROLLBACK",
+        "BEGIN",
+        "-- COMMIT\nSELECT 1",
+        "SELECT 1 AS commit",
+        "COMMIT PREPARED 'x'",
+    ] {
+        // `COMMIT PREPARED` is classified as a write by the SQL classifier itself.
+        assert_eq!(script_commits(s), s.starts_with("COMMIT PREPARED"), "{s:?}");
+    }
+}
+
+/// On production the write guard treats a COMMIT in a tab that holds a transaction as a write.
+#[test]
+fn committing_a_tabs_transaction_is_a_write_for_the_production_guard() {
+    // Manual commit, or a transaction the tab already has open.
+    assert!(commit_guard_reason("COMMIT", &tab("a", true, false), false).is_some());
+    assert!(commit_guard_reason("select 1; end", &tab("a", false, true), false).is_some());
+    // What the engine knows counts even when the tab claims nothing.
+    assert!(commit_guard_reason("COMMIT", &tab("a", false, false), true).is_some());
+    // Rolling back discards; ordinary statements are judged by the classifier as before.
+    assert!(commit_guard_reason("ROLLBACK", &tab("a", true, true), true).is_none());
+    assert!(commit_guard_reason("UPDATE t SET n = 1", &tab("a", true, true), true).is_none());
+    // An auto-commit tab without a transaction: unchanged behaviour.
+    let script = "BEGIN; UPDATE t SET n = 1; COMMIT";
+    assert!(commit_guard_reason(script, &tab("a", false, false), false).is_none());
 }

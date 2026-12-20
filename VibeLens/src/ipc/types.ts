@@ -391,6 +391,24 @@ export interface MaskedCell {
 /** int8/numeric/money arrive as strings; bytea as {$bytes, len}; json as embedded JSON; an oversized value as a `TruncatedCell`; masked personal data as a `MaskedCell`. */
 export type Cell = null | boolean | number | string | { $bytes: string; len: number } | TruncatedCell | MaskedCell | unknown[] | Record<string, unknown>;
 
+/** The transaction a SQL tab's kept PostgreSQL session is in. */
+export type TxState = "none" | "open" | "aborted" | "lost";
+
+export interface TabTx {
+  state: TxState;
+  /** When the transaction was first seen open (ms since the Unix epoch). */
+  sinceMs: number | null;
+  /** A statement, a cancel or a commit is in flight on the session. */
+  busy: boolean;
+}
+
+/** The SQL tab a PostgreSQL run comes from. */
+export interface PgTabArgs {
+  key: string;
+  manual: boolean;
+  expectOpen: boolean;
+}
+
 export type QueryEvent =
   | { type: "started"; queryId: string; statementCount: number }
   | { type: "columns"; statementIndex: number; columns: ColumnMeta[] }
@@ -412,6 +430,8 @@ export type QueryEvent =
       costUsdEstimate: number | null;
       engineQueryId: string | null;
     }
+  /** PostgreSQL tab runs: what the tab's session holds after the run. Sent just before the terminal event. */
+  | { type: "transaction"; status: TabTx }
   /** Something to tell the user that is not an error (PostgreSQL: the connection was lost and re-opened). */
   | { type: "notice"; message: string }
   | { type: "finished"; elapsedMs: number }

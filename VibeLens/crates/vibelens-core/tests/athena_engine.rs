@@ -35,6 +35,7 @@ fn kinds(events: &[QueryEvent]) -> Vec<&'static str> {
             QueryEvent::Finished { .. } => "finished",
             QueryEvent::Failed { .. } => "failed",
             QueryEvent::Notice { .. } => "notice",
+            QueryEvent::Transaction { .. } => "transaction",
         })
         .collect()
 }

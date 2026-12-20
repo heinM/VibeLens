@@ -9,6 +9,9 @@ import { useMenu } from "../ui/Menu";
 import { envBg, envText } from "../ui/env";
 import { tabIdentity, tabTooltip } from "./tabIdentity";
 import { MOD } from "../ui/platform";
+import { NO_TX, closePrompt, holdsTransaction, txBadge } from "../../lib/txState";
+import { useTxStore } from "../../store/useTxStore";
+import { TxBadgeChip } from "./TxControls";
 import "./tabStrip.css";
 
 /** What a tab shows as its name: tables read `schema.name` outside `public`; diagrams name their schema. */
@@ -38,7 +41,11 @@ export function TabStrip() {
     stripRef.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [activeTabId, tabs.length]);
 
-  const requestClose = (t: WorkspaceTab) => (t.dirty ? setClosing(t) : closeTab(t.id));
+  const txByTab = useTxStore((s) => s.byTab);
+  const txOf = (t: WorkspaceTab) => txByTab[t.id]?.tx ?? NO_TX;
+  // Asks first when the tab has unsaved text or an open transaction (closing rolls it back).
+  const requestClose = (t: WorkspaceTab) => (closePrompt(t.title, t.dirty, txOf(t)) ? setClosing(t) : closeTab(t.id));
+  const prompt = closing ? closePrompt(closing.title, closing.dirty, txOf(closing)) : null;
 
   return (
     <div className="flex h-9 shrink-0 items-stretch border-b border-border bg-panel">
@@ -67,7 +74,7 @@ export function TabStrip() {
               onContextMenu={(e) =>
                 openAt(e, [
                   { label: "Close", onSelect: () => requestClose(t) },
-                  { label: "Close others", disabled: tabs.length < 2, onSelect: () => tabs.filter((o) => o.id !== t.id).forEach((o) => !o.dirty && closeTab(o.id)) },
+                  { label: "Close others", disabled: tabs.length < 2, onSelect: () => tabs.filter((o) => o.id !== t.id).forEach((o) => !o.dirty && !holdsTransaction(txOf(o)) && closeTab(o.id)) },
                 ])
               }
               onKeyDown={(e) => {
@@ -97,6 +104,7 @@ export function TabStrip() {
                   </span>
                 )}
               </span>
+              {txBadge(txOf(t)) && <TxBadgeChip badge={txBadge(txOf(t))!} compact />}
               <button
                 type="button"
                 aria-label={t.dirty ? `Close ${label} (unsaved changes)` : `Close ${label}`}
@@ -130,15 +138,15 @@ export function TabStrip() {
       {menuNode}
       <ConfirmDialog
         open={closing !== null}
-        title="Discard unsaved changes?"
-        confirmText="Discard"
+        title={prompt?.title ?? "Discard unsaved changes?"}
+        confirmText={prompt?.confirmText ?? "Discard"}
         danger
         onCancel={() => setClosing(null)}
         onConfirm={() => {
           if (closing) closeTab(closing.id);
           setClosing(null);
         }}
-        body={<p>“{closing?.title}” has changes that have not been saved. Closing it will lose them.</p>}
+        body={<p>{prompt?.body}</p>}
       />
     </div>
   );

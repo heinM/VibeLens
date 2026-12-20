@@ -41,7 +41,7 @@ use crate::error::{CoreError, Result};
 use crate::iceberg::{IcebergDeps, IcebergHandle};
 use crate::model::*;
 use crate::mysql::{MysqlConnectParams, MysqlHandle};
-use crate::pg::{PgConnectParams, PgHandle};
+use crate::pg::{PgConnectParams, PgHandle, PgTab};
 use crate::ports::{
     CredentialFn, CredentialSource, FileVersion, ProfileStore, SecretVault, ToolBackend,
     TunnelHandle, TunnelProvider,
@@ -112,6 +112,8 @@ pub struct PgRun<'a> {
     pub query_id: String,
     pub sql: &'a str,
     pub opts: ExecOptions,
+    /// The SQL tab the run belongs to, when it may keep a session for an open transaction.
+    pub tab: Option<PgTab>,
 }
 
 struct PgEntry {
@@ -839,6 +841,7 @@ impl ConnectionManager {
             query_id,
             sql,
             opts,
+            tab,
         } = run;
         let fail = |error: CoreError| QueryEvent::Failed {
             statement_index: None,
@@ -867,7 +870,15 @@ impl ConnectionManager {
                 }
             }
             let unsent = handle
-                .execute_stream_unsent(query_id.clone(), sql, &opts, &cancel, &tx, !redialed)
+                .execute_stream_unsent(
+                    query_id.clone(),
+                    sql,
+                    &opts,
+                    &cancel,
+                    &tx,
+                    !redialed,
+                    tab.as_ref(),
+                )
                 .await;
             match unsent {
                 None => return,
@@ -882,6 +893,47 @@ impl ConnectionManager {
                     return;
                 }
             }
+        }
+    }
+
+    /// The open pool for `(profile, database)`, if there is one. Never connects.
+    fn pg_open(&self, profile_id: &str, database: Option<&str>) -> Option<Arc<PgHandle>> {
+        let profile = self.profiles.get(profile_id).ok()?;
+        let key = (profile.id.clone(), profile.effective_database(database));
+        self.lock().pg.get(&key).map(|e| e.handle.clone())
+    }
+
+    /// What the SQL tab `key` holds on `(profile, database)`: an open or aborted transaction,
+    /// one that was lost, or nothing. Never connects; no connection means nothing is held.
+    pub fn pg_tab_status(&self, profile_id: &str, database: Option<&str>, key: &str) -> TabTx {
+        self.pg_open(profile_id, database)
+            .map(|h| h.tab_status(key))
+            .unwrap_or_default()
+    }
+
+    /// Commits or rolls back the transaction the SQL tab `key` has open.
+    pub async fn pg_tab_end(
+        &self,
+        profile_id: &str,
+        database: Option<&str>,
+        key: &str,
+        commit: bool,
+    ) -> Result<TabTx> {
+        match self.pg_open(profile_id, database) {
+            Some(h) => h.tab_end(key, commit).await,
+            // The connection was closed or replaced, and the transaction with it.
+            None => Err(CoreError::NotConnected(
+                "The connection this tab's transaction was on is no longer open. The transaction is gone and nothing in it was committed."
+                    .into(),
+            )),
+        }
+    }
+
+    /// The SQL tab `key` is closing or leaving `(profile, database)`: its kept session, if
+    /// any, is released (an open transaction is rolled back).
+    pub fn pg_tab_release(&self, profile_id: &str, database: Option<&str>, key: &str) {
+        if let Some(h) = self.pg_open(profile_id, database) {
+            h.tab_release(key);
         }
     }
 

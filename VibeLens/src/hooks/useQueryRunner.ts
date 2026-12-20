@@ -10,7 +10,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { splitStatements } from "../components/editor/sqlSplit";
 import { asError } from "../ipc/commands";
-import type { Cell, ColumnMeta, EngineKind, Environment, ErrorPayload, ExecOptions, QueryEvent } from "../ipc/types";
+import type { Cell, ColumnMeta, EngineKind, Environment, ErrorPayload, ExecOptions, PgTabArgs, QueryEvent, TabTx } from "../ipc/types";
 import { stripErrorDetail } from "../lib/sqlIntel/redact";
 import { useHistoryStore, type HistoryInput } from "../store/useHistoryStore";
 import { showToast } from "../components/grid/toast";
@@ -61,6 +61,9 @@ export interface RunArgs {
   sql: string;
   options?: Partial<ExecOptions>;
   confirmed?: boolean;
+  /** PostgreSQL SQL tabs: the tab the run belongs to, and where its transaction state is reported. */
+  tab?: PgTabArgs;
+  onTransaction?: (status: TabTx) => void;
 }
 
 export interface QueryRunner {
@@ -163,6 +166,7 @@ export function useQueryRunner(): QueryRunner {
   const mountedRef = useRef(true);
   /** The run (token) whose terminal event has arrived; its id must not be picked up afterwards. */
   const endedRef = useRef(0);
+  const onTransactionRef = useRef<((status: TabTx) => void) | null>(null);
 
   const [version, setVersion] = useState(0);
   const [runId, setRunId] = useState(0);
@@ -241,6 +245,9 @@ export function useQueryRunner(): QueryRunner {
         case "notice":
           // Not part of any result: the run carries on (on a new session) and still ends normally.
           showToast({ title: ev.message, tone: "info" });
+          return;
+        case "transaction":
+          onTransactionRef.current?.(ev.status);
           return;
         case "started": {
           queryIdRef.current = ev.queryId;
@@ -357,6 +364,7 @@ export function useQueryRunner(): QueryRunner {
         stmtStart: performance.now(),
         recorded: false,
       };
+      onTransactionRef.current = args.onTransaction ?? null;
       setRunId(token);
       setRunning(true);
       bumpNow();
@@ -367,6 +375,7 @@ export function useQueryRunner(): QueryRunner {
           sql: args.sql,
           options: args.options,
           confirmed: args.confirmed,
+          tab: engine === "postgres" ? args.tab : undefined,
           onEvent: (ev) => handleEvent(token, ev),
         });
         // The id is known before the first event: PostgreSQL returns it while the connection is
