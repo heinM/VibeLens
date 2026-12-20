@@ -52,7 +52,7 @@ jobs:
             args: ""
             targets: ""
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 300
     defaults:
       run:
         working-directory: VibeLens
