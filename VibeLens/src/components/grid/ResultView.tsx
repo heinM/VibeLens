@@ -146,6 +146,7 @@ export const ResultView = memo(function ResultView({
   const { buildEntries, dialog: exportDialog } = useCopyExport({
     columns,
     rows: shownRows,
+    filtered: filtered !== null,
     getRange: () => (selectionRef.current ? selectionRange(selectionRef.current) : null),
     baseName: context?.name ?? "results",
     notify,

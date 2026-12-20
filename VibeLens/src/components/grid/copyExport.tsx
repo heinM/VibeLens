@@ -15,6 +15,8 @@ export interface CopyExportArgs {
   rows: Cell[][];
   /** Rows for "all rows" copies and exports when they differ from what is displayed (table tabs: loaded rows without unsaved edits). */
   sourceRows?: Cell[][];
+  /** A results filter is set, so `rows` are only the rows it keeps; the export dialog says so. */
+  filtered?: boolean;
   /** Current grid selection as a cell range, or null. */
   getRange: () => CellRange | null;
   /** Source table when known: used for INSERT export and the file name. */
@@ -115,6 +117,7 @@ export function useCopyExport(args: CopyExportArgs): { buildEntries: () => MenuE
       getRows={() => ref.current.sourceRows ?? ref.current.rows}
       baseName={args.baseName}
       table={args.table ?? null}
+      filtered={args.filtered}
     />
   );
   return { buildEntries, dialog };

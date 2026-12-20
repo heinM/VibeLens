@@ -34,6 +34,7 @@ export function ExportDialog({
   getRows,
   baseName,
   table,
+  filtered,
 }: {
   /** null = closed */
   format: ExportFormat | null;
@@ -43,6 +44,8 @@ export function ExportDialog({
   getRows: () => Cell[][];
   baseName: string;
   table: InsertTarget | null;
+  /** A results filter is set: the rows are only the ones it keeps. */
+  filtered?: boolean;
 }) {
   const [bom, setBom] = useState(() => readStorage("vg.export.bom") === "1");
   const [header, setHeader] = useState(true);
@@ -134,7 +137,8 @@ export function ExportDialog({
     >
       <div className="space-y-4">
         <p className="text-[13px] text-muted">
-          {formatCount(rowCount)} loaded {rowCount === 1 ? "row" : "rows"}, {columns.length} {columns.length === 1 ? "column" : "columns"}. Only rows already loaded in the grid are exported.
+          {formatCount(rowCount)} {filtered ? "filtered" : "loaded"} {rowCount === 1 ? "row" : "rows"}, {columns.length} {columns.length === 1 ? "column" : "columns"}.{" "}
+          {filtered ? "A filter is set: only the loaded rows it keeps are exported. Clear it to export every loaded row." : "Only rows already loaded in the grid are exported."}
         </p>
         {cutCount > 0 && (
           <p role="alert" className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[12px] leading-5 text-fg">
