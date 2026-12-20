@@ -1,7 +1,7 @@
 import { hasAccessTab, openAccessTab } from "../access/runAccess";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, ChevronRight, Ellipsis, FlaskConical, Import, Layers, Plus, Share } from "lucide-react";
+import { ChevronDown, ChevronRight, Ellipsis, FlaskConical, Folder, FolderOpen, Import, Layers, Plus, Share } from "lucide-react";
 import { useUIStore } from "../../store/useUIStore";
 import { useWorkspaceStore } from "../../store/useWorkspaceStore";
 import { useConnect, useConnectionStatuses, useDisconnect } from "../../hooks/useConnectionStatus";
@@ -18,6 +18,8 @@ import { ENGINE_NAME } from "../../lib/engines";
 import { redshiftSummary } from "../connections/redshiftForm";
 import { demoProfiles } from "./demoProfiles";
 import { SectionHeader } from "./TreeRow";
+import { FolderDialog, type FolderRequest } from "./FolderDialog";
+import { ENV_ORDER, folderNames, folderOf, layoutConnections } from "./folders";
 
 /** An empty worksheet bound to an Iceberg connection (the Postgres-only `newSqlTab` would drop the binding). */
 function openIcebergBlankTab(profileId: string) {
@@ -35,9 +37,10 @@ function profileTitle(p: ConnectionProfile): string {
   return `${p.name} (Apache Iceberg, ${where})`;
 }
 
-const ENV_ORDER: Environment[] = ["prod", "staging", "test", "dev"];
 const GROUP_KEY = "vibelens.connections.groupByEnv";
 const COLLAPSED_KEY = "vibelens.connections.collapsedEnvs";
+// Which folders are closed is a view preference of this machine; the folders themselves are on the profiles.
+const COLLAPSED_FOLDERS_KEY = "vibelens.connections.collapsedFolders";
 
 function loadGroup(): boolean {
   try {
@@ -51,6 +54,15 @@ function loadCollapsed(): Environment[] {
   try {
     const v: unknown = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
     return Array.isArray(v) ? v.filter((x): x is Environment => ENV_ORDER.includes(x as Environment)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadCollapsedFolders(): string[] {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(COLLAPSED_FOLDERS_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
   } catch {
     return [];
   }
@@ -77,6 +89,9 @@ export function ProfileList() {
   const qc = useQueryClient();
   const [grouped, setGrouped] = useState(loadGroup);
   const [collapsed, setCollapsed] = useState<Environment[]>(loadCollapsed);
+  const [collapsedFolders, setCollapsedFolders] = useState<string[]>(loadCollapsedFolders);
+  const [folderRequest, setFolderRequest] = useState<FolderRequest | null>(null);
+  const [folderError, setFolderError] = useState<ReturnType<typeof asError> | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
   const [demoError, setDemoError] = useState<ReturnType<typeof asError> | null>(null);
 
@@ -113,6 +128,43 @@ export function ProfileList() {
     setCollapsed(next);
   };
 
+  const toggleFolder = (name: string) => {
+    setCollapsedFolders((c) => {
+      const next = c.includes(name) ? c.filter((f) => f !== name) : [...c, name];
+      save(COLLAPSED_FOLDERS_KEY, JSON.stringify(next));
+      return next;
+    });
+  };
+
+  /** Files connections under `folder` (null: none). Rust changes only the folder of each stored profile. */
+  const setFolder = async (ids: string[], folder: string | null) => {
+    try {
+      await api.setProfileFolder(ids, folder);
+    } finally {
+      await qc.invalidateQueries({ queryKey: PROFILES_KEY });
+    }
+  };
+  /** For menu actions that have no dialog to show a failure in. */
+  const setFolderNow = (ids: string[], folder: string | null) => {
+    setFolderError(null);
+    setFolder(ids, folder).catch((e) => setFolderError(asError(e)));
+  };
+
+  const folderMenu = (name: string, items: ConnectionProfile[]): MenuEntry[] => [
+    {
+      label: "Rename folder…",
+      onSelect: () =>
+        setFolderRequest({
+          title: "Rename folder",
+          description: `Renames “${name}” for the ${items.length === 1 ? "connection" : `${items.length} connections`} in it. Typing the name of another folder merges the two.`,
+          confirmText: "Rename",
+          initial: name,
+          apply: (next) => setFolder(items.map((p) => p.id), next),
+        }),
+    },
+    { label: "Remove folder (keeps its connections)", onSelect: () => setFolderNow(items.map((p) => p.id), null) },
+  ];
+
   const stateOf = (id: string) => statuses?.find((s) => s.profileId === id)?.state ?? "disconnected";
 
   const menuFor = (p: ConnectionProfile): MenuEntry[] => {
@@ -132,10 +184,23 @@ export function ProfileList() {
       ...(hasAccessTab(p.engine) ? [{ label: "Roles & access", onSelect: () => openAccessTab(p.id, null) }] : []),
       "separator",
       { label: "Edit connection…", onSelect: () => openWizard(p.id) },
+      "separator",
+      {
+        label: "Move to folder…",
+        onSelect: () =>
+          setFolderRequest({
+            title: "Move to folder",
+            description: `Files “${p.name}” under a folder in the Connections list.`,
+            confirmText: "Move",
+            initial: folderOf(p) ?? "",
+            apply: (next) => setFolder([p.id], next),
+          }),
+      },
+      ...(folderOf(p) ? [{ label: `Remove from “${folderOf(p)}”`, onSelect: () => setFolderNow([p.id], null) }] : []),
     ];
   };
 
-  const renderRow = (p: ConnectionProfile) => {
+  const renderRow = (p: ConnectionProfile, inFolder = false) => {
           const selected = p.id === activeProfileId;
           const st = stateOf(p.id);
           return (
@@ -153,7 +218,8 @@ export function ProfileList() {
                 if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) openFrom(e.currentTarget, menuFor(p));
               }}
               className={cn(
-                "group relative flex h-8 cursor-default items-center gap-2 pl-3 pr-1 outline-none",
+                "group relative flex h-8 cursor-default items-center gap-2 pr-1 outline-none",
+                inFolder ? "pl-7" : "pl-3",
                 selected ? "bg-accent/15" : "hover:bg-panel-2",
               )}
             >
@@ -178,6 +244,8 @@ export function ProfileList() {
           );
   };
 
+  const layout = layoutConnections(profiles ?? [], grouped);
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-panel">
       <SectionHeader
@@ -185,7 +253,7 @@ export function ProfileList() {
         count={profiles?.length}
         actions={
           <>
-            <IconButton label={grouped ? "Ungroup connections" : "Group connections by environment"} onClick={toggleGrouped}>
+            <IconButton label={grouped ? "Stop grouping connections by environment" : "Group connections by environment (folders stay on top)"} onClick={toggleGrouped}>
               <Layers className={cn("size-4", grouped && "text-accent")} />
             </IconButton>
             <IconButton label="Import connections" onClick={() => useUIStore.getState().setImportOpen(true)}>
@@ -230,9 +298,49 @@ export function ProfileList() {
             </div>
           </div>
         )}
-        {profiles && !grouped && profiles.map(renderRow)}
-        {profiles && grouped && ENV_ORDER.map((env) => {
-          const items = profiles.filter((p) => p.environment === env);
+        {folderError && (
+          <div className="p-2">
+            <ErrorBox error={folderError} />
+          </div>
+        )}
+        {layout.folders.map(({ name, items }) => {
+          const open = !collapsedFolders.includes(name);
+          return (
+            <div key={`folder:${name}`}>
+              <div
+                role="button"
+                tabIndex={0}
+                aria-expanded={open}
+                aria-label={`Folder ${name}, ${items.length} connection${items.length === 1 ? "" : "s"}`}
+                onClick={() => toggleFolder(name)}
+                onContextMenu={(e) => openAt(e, folderMenu(name, items))}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    toggleFolder(name);
+                  }
+                  if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) openFrom(e.currentTarget, folderMenu(name, items));
+                }}
+                title="Click to expand or collapse. Right-click to rename or remove the folder."
+                className="flex h-7 cursor-default items-center gap-1 pl-1.5 pr-2 text-[12px] font-medium outline-none hover:bg-panel-2"
+              >
+                {open ? <ChevronDown className="size-3.5 text-muted" /> : <ChevronRight className="size-3.5 text-muted" />}
+                {open ? <FolderOpen className="size-3.5 shrink-0 text-muted" /> : <Folder className="size-3.5 shrink-0 text-muted" />}
+                <span className="min-w-0 flex-1 truncate">{name}</span>
+                {/* A closed folder must not hide that production is inside it. */}
+                {!open && items.some((p) => p.environment === "prod") && <EnvBadge env="prod" />}
+                <span className="text-[11px] font-normal tabular-nums text-muted">{items.length}</span>
+              </div>
+              {open && items.map((p) => renderRow(p, true))}
+            </div>
+          );
+        })}
+        {!grouped && layout.folders.length > 0 && layout.unfiled.length > 0 && (
+          <div className="flex h-7 items-center pl-3 pr-2 text-[11px] uppercase tracking-wide text-muted">Not in a folder</div>
+        )}
+        {!grouped && layout.unfiled.map((p) => renderRow(p))}
+        {grouped && ENV_ORDER.map((env) => {
+          const items = layout.unfiled.filter((p) => p.environment === env);
           if (items.length === 0) return null;
           const open = !collapsed.includes(env);
           return (
@@ -255,12 +363,13 @@ export function ProfileList() {
                 <EnvBadge env={env} />
                 <span className="ml-auto tabular-nums">{items.length}</span>
               </div>
-              {open && items.map(renderRow)}
+              {open && items.map((p) => renderRow(p))}
             </div>
           );
         })}
       </div>
       {menuNode}
+      <FolderDialog request={folderRequest} existing={folderNames(profiles ?? [])} onClose={() => setFolderRequest(null)} />
     </div>
   );
 }

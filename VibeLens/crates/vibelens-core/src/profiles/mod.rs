@@ -89,6 +89,32 @@ pub fn trust_host_key(
     store.upsert(profile)
 }
 
+/// Files the saved profiles `ids` under `folder` (`None` or blank: out of any folder). This is
+/// how the sidebar moves connections, renames a folder (every connection in it gets the new
+/// name) and removes one (they all get `None`): nothing else of a profile is touched, so a
+/// move can never carry stale settings from the webview.
+///
+/// The name is checked before anything is written. An id that no longer exists is an error.
+pub fn set_folder(
+    store: &dyn ProfileStore,
+    ids: &[String],
+    folder: Option<&str>,
+) -> Result<Vec<ConnectionProfile>> {
+    let folder = crate::model::normalise_folder(folder).map_err(CoreError::Invalid)?;
+    let mut profiles = Vec::with_capacity(ids.len());
+    for id in ids {
+        profiles.push(store.get(id)?);
+    }
+    profiles
+        .into_iter()
+        .filter(|p| p.folder != folder)
+        .map(|mut p| {
+            p.folder = folder.clone();
+            store.upsert(p)
+        })
+        .collect()
+}
+
 /// [`ProfileStore`] backed by `profiles.json` in the app config directory.
 pub struct JsonProfileStore {
     path: PathBuf,
@@ -208,6 +234,8 @@ impl ProfileStore for JsonProfileStore {
             return Err(CoreError::Invalid("profile name must not be empty".into()));
         }
         crate::cleartext::check_profile(&profile)?;
+        profile.folder = crate::model::normalise_folder(profile.folder.as_deref())
+            .map_err(CoreError::Invalid)?;
         profile.id = profile.id.trim().to_string();
 
         let mut guard = self.loaded()?;
@@ -257,5 +285,71 @@ impl ProfileStore for JsonProfileStore {
         self.persist(&next)?;
         *list = next;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    fn store_with(names: &[&str]) -> (tempfile::TempDir, JsonProfileStore, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonProfileStore::new(dir.path().to_path_buf()).unwrap();
+        let ids = names
+            .iter()
+            .map(|name| {
+                let p: ConnectionProfile = serde_json::from_value(serde_json::json!({
+                    "id": "", "name": name, "engine": "postgres", "host": "localhost",
+                    "port": 5432, "database": null, "auth": {"kind": "none"}, "tunnel": null,
+                    "color": null, "createdAt": null, "updatedAt": null,
+                }))
+                .unwrap();
+                store.upsert(p).unwrap().id
+            })
+            .collect();
+        (dir, store, ids)
+    }
+
+    #[test]
+    fn folders_are_set_renamed_and_removed_and_survive_a_reload() {
+        let (dir, store, ids) = store_with(&["a", "b", "c"]);
+        let moved = set_folder(&store, &ids[..2], Some("  Team   A ")).unwrap();
+        assert_eq!(moved.len(), 2);
+        assert!(moved.iter().all(|p| p.folder.as_deref() == Some("Team A")));
+        assert_eq!(store.get(&ids[2]).unwrap().folder, None);
+
+        // Rename: every connection in the folder gets the new name. Unchanged ones are not rewritten.
+        assert_eq!(
+            set_folder(&store, &ids[..2], Some("Team A")).unwrap().len(),
+            0
+        );
+        set_folder(&store, &ids[..2], Some("Orders")).unwrap();
+
+        let reloaded = JsonProfileStore::new(dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            reloaded.get(&ids[0]).unwrap().folder.as_deref(),
+            Some("Orders")
+        );
+        assert_eq!(reloaded.get(&ids[0]).unwrap().name, "a");
+
+        // Remove: blank and None both mean "no folder".
+        set_folder(&store, &ids[..1], Some("  ")).unwrap();
+        set_folder(&store, &ids[1..2], None).unwrap();
+        assert!(store.list().unwrap().iter().all(|p| p.folder.is_none()));
+    }
+
+    #[test]
+    fn a_bad_name_or_unknown_id_changes_nothing() {
+        let (_dir, store, ids) = store_with(&["a", "b"]);
+        assert!(set_folder(&store, &ids, Some(&"x".repeat(61))).is_err());
+        assert!(set_folder(&store, &ids, Some("two\nlines")).is_err());
+        let mut with_unknown = ids.clone();
+        with_unknown.push("no-such-profile".into());
+        assert!(set_folder(&store, &with_unknown, Some("Team")).is_err());
+        assert!(store.list().unwrap().iter().all(|p| p.folder.is_none()));
+        // Saving a profile checks the name too.
+        let mut p = store.get(&ids[0]).unwrap();
+        p.folder = Some("x".repeat(61));
+        assert!(store.upsert(p).is_err());
     }
 }

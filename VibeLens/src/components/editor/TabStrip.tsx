@@ -6,7 +6,8 @@ import { useProfiles } from "../../hooks/useProfiles";
 import { useTabActions } from "../../hooks/useTabActions";
 import { ConfirmDialog, IconButton } from "../ui";
 import { useMenu } from "../ui/Menu";
-import { envBg } from "../ui/env";
+import { envBg, envText } from "../ui/env";
+import { tabIdentity, tabTooltip } from "./tabIdentity";
 import { MOD } from "../ui/platform";
 import "./tabStrip.css";
 
@@ -47,14 +48,14 @@ export function TabStrip() {
           const isActive = t.id === activeTabId;
           const Icon = tabIcon(t.kind);
           const label = tabLabel(t);
-          const where = [profile?.name, t.kind !== "valkey" ? t.database : null].filter(Boolean).join(" / ");
+          const identity = tabIdentity(t, profile);
           return (
             <div
               key={t.id}
               role="tab"
               aria-selected={isActive}
               tabIndex={isActive ? 0 : -1}
-              title={where ? `${KIND_NOUN[t.kind]}: ${label}\n${where}` : `${KIND_NOUN[t.kind]}: ${label}`}
+              title={tabTooltip(KIND_NOUN[t.kind], label, identity)}
               onClick={() => setActive(t.id)}
               onMouseDown={(e) => e.button === 1 && e.preventDefault()}
               onAuxClick={(e) => {
@@ -74,12 +75,28 @@ export function TabStrip() {
               }}
               className={cn(
                 "group relative flex max-w-56 min-w-28 shrink-0 cursor-default items-center gap-1.5 border-r border-border pl-3 pr-1.5 text-xs outline-none",
-                isActive ? "bg-bg text-fg" : "text-muted hover:bg-panel-2 hover:text-fg",
+                isActive ? "text-fg" : "text-muted hover:text-fg",
+                // Production is tinted as a whole, active or not: the thin line alone is easy to miss.
+                // One background per state, so no two classes compete for it.
+                identity.isProd ? (isActive ? "bg-env-prod/15" : "bg-env-prod/10 hover:bg-env-prod/15") : isActive ? "bg-bg" : "hover:bg-panel-2",
               )}
             >
-              <span aria-hidden className={cn("absolute inset-x-0 top-0 h-0.5", profile ? envBg[profile.environment] : "bg-transparent", !isActive && "opacity-50")} />
+              <span
+                aria-hidden
+                className={cn("absolute inset-x-0 top-0", identity.isProd ? "h-1" : "h-0.5", profile ? envBg[profile.environment] : "bg-transparent", !isActive && !identity.isProd && "opacity-50")}
+              />
               <Icon className="size-3.5 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{label}</span>
+              {/* Two short lines inside the strip's height: the tab is no wider than before (same min and max width). */}
+              <span className="flex min-w-0 flex-1 flex-col justify-center leading-none">
+                <span className="truncate leading-[14px]">{label}</span>
+                {identity.where && (
+                  // `w-0 min-w-full`: as wide as the name above, never the reason a tab grows.
+                  <span className="flex w-0 min-w-full items-center gap-1 text-[10px] leading-[12px] text-muted">
+                    {identity.isProd && <span className={cn("shrink-0 font-bold uppercase tracking-wider", envText.prod)}>Prod</span>}
+                    <span className="truncate">{identity.where}</span>
+                  </span>
+                )}
+              </span>
               <button
                 type="button"
                 aria-label={t.dirty ? `Close ${label} (unsaved changes)` : `Close ${label}`}

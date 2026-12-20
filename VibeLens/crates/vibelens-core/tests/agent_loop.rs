@@ -376,6 +376,7 @@ fn profile(
         iceberg: None,
         redshift: None,
         mysql: Default::default(),
+        folder: None,
     }
 }
 

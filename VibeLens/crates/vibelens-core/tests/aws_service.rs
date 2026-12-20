@@ -111,6 +111,7 @@ fn conn(auth: AuthMethod) -> ConnectionProfile {
         iceberg: None,
         redshift: None,
         mysql: Default::default(),
+        folder: None,
     }
 }
 

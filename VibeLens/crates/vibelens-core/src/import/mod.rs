@@ -376,6 +376,7 @@ impl Draft {
             iceberg: None,
             redshift: None,
             mysql: Default::default(),
+            folder: None,
         };
         ImportCandidate {
             source,

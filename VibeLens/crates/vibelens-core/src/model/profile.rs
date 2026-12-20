@@ -358,6 +358,32 @@ pub struct ConnectionProfile {
     /// MySQL settings; ignored for other engines.
     #[serde(default)]
     pub mysql: super::mysql::MysqlOptions,
+    /// The folder this connection is filed under in the sidebar, or `None`. A label only: a
+    /// folder exists for as long as a connection names it. Stored through [`normalise_folder`].
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+/// Longest folder name the store accepts.
+pub const MAX_FOLDER_CHARS: usize = 60;
+
+/// A folder name as it is stored: trimmed, inner whitespace runs collapsed, blank meaning "no
+/// folder". Refuses control characters and names longer than [`MAX_FOLDER_CHARS`].
+pub fn normalise_folder(folder: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let Some(raw) = folder else { return Ok(None) };
+    if raw.chars().any(char::is_control) {
+        return Err("a folder name cannot contain line breaks or control characters".into());
+    }
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().count() > MAX_FOLDER_CHARS {
+        return Err(format!(
+            "a folder name can be at most {MAX_FOLDER_CHARS} characters"
+        ));
+    }
+    Ok(Some(name))
 }
 
 /// The Postgres database a call runs against: the requested one, else the profile's configured
@@ -533,5 +559,32 @@ pub mod vault_keys {
     /// secret, but kept next to it so a hand-edited profile cannot move the secret elsewhere.
     pub fn engine_secret_origin(profile_id: &str) -> String {
         format!("profile:{profile_id}:engine-secret-origin")
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[test]
+    fn folder_names_are_trimmed_and_bounded() {
+        assert_eq!(normalise_folder(None), Ok(None));
+        assert_eq!(normalise_folder(Some("   ")), Ok(None));
+        assert_eq!(
+            normalise_folder(Some("  Team   A ")),
+            Ok(Some("Team A".to_string()))
+        );
+        assert!(normalise_folder(Some("a\nb")).is_err());
+        assert!(normalise_folder(Some(&"x".repeat(MAX_FOLDER_CHARS))).is_ok());
+        assert!(normalise_folder(Some(&"x".repeat(MAX_FOLDER_CHARS + 1))).is_err());
+    }
+
+    #[test]
+    fn a_profile_saved_before_folders_existed_loads_without_one() {
+        let json = r#"{"id":"a","name":"n","engine":"postgres","host":"h","port":5432,
+            "database":null,"auth":{"kind":"none"},"tunnel":null,"color":null,
+            "createdAt":null,"updatedAt":null}"#;
+        let p: ConnectionProfile = serde_json::from_str(json).unwrap();
+        assert_eq!(p.folder, None);
     }
 }

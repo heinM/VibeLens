@@ -159,6 +159,7 @@ fn base(name: &str, options: Option<IcebergOptions>) -> ConnectionProfile {
         iceberg: options,
         redshift: None,
         mysql: Default::default(),
+        folder: None,
     }
 }
 

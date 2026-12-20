@@ -77,6 +77,7 @@ pub fn run() {
             commands::profiles::delete_profile,
             commands::profiles::test_connection,
             commands::profiles::trust_host_key,
+            commands::profiles::set_profile_folder,
             commands::profiles::profile_secret_status,
             commands::connections::connect,
             commands::connections::disconnect,

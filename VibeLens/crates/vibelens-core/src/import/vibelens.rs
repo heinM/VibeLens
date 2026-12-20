@@ -94,6 +94,9 @@ pub struct SharedConnection {
     pub redshift: Option<RedshiftOptions>,
     #[serde(default)]
     pub mysql: MysqlOptions,
+    /// The sidebar folder: a label, so a shared set of connections arrives organised.
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -225,6 +228,7 @@ impl SharedConnection {
             iceberg,
             redshift,
             mysql,
+            folder,
         } = profile;
         if let Some(proxy) = pg.pgproxy.as_mut() {
             proxy.health_url = without_url_credentials(proxy.health_url.take());
@@ -247,6 +251,7 @@ impl SharedConnection {
             iceberg,
             redshift: shareable_redshift(redshift),
             mysql,
+            folder,
         }
     }
 
@@ -272,6 +277,7 @@ impl SharedConnection {
             iceberg,
             redshift,
             mysql,
+            folder,
         } = self;
 
         // Turning masking off is a confirmed, recorded action in the connection editor
@@ -337,6 +343,8 @@ impl SharedConnection {
             iceberg,
             redshift: shareable_redshift(redshift),
             mysql,
+            // Checked (length, control characters) when the profile is saved.
+            folder,
         };
         let paths = machine_paths(&profile);
         if !paths.is_empty() {
@@ -536,7 +544,8 @@ fn read_entry(
             "has a name longer than {MAX_NAME_CHARS} characters"
         ));
     }
-    let (profile, warnings) = shared.into_profile();
+    let (mut profile, warnings) = shared.into_profile();
+    profile.folder = normalise_folder(profile.folder.as_deref())?;
     // The same check the profile store makes on save, so nothing is offered that cannot be added.
     crate::cleartext::check_profile(&profile).map_err(|e| e.to_string())?;
     Ok((profile, warnings))
@@ -655,6 +664,7 @@ mod tests {
             iceberg: None,
             redshift: None,
             mysql: MysqlOptions::default(),
+            folder: None,
         }
     }
 
@@ -676,6 +686,7 @@ mod tests {
         // Postgres, password, SSH private key (passphrase in the keychain), pinned host key.
         let mut p = base("pg-password", EngineKind::Postgres);
         p.environment = Environment::Prod;
+        p.folder = Some("Team Orders".into());
         p.pii_masking = PiiMasking::Off;
         p.ai_data_access = AiDataAccess::Results;
         p.tls.ca_cert_path = Some("/Users/someone/certs/corp-ca.pem".into());
@@ -1097,6 +1108,7 @@ mod tests {
         let by_name = |n: &str| candidates.iter().find(|c| c.profile.name == n).unwrap();
         let prod = by_name("pg-password");
         assert_eq!(prod.profile.environment, Environment::Prod);
+        assert_eq!(prod.profile.folder.as_deref(), Some("Team Orders"));
         assert!(prod.warnings.iter().any(|w| w.contains("masking on")));
         assert!(prod.warnings.iter().any(|w| w.contains("schema only")));
         assert!(prod.warnings.iter().any(|w| w.contains("id_ed25519")));
@@ -1241,6 +1253,9 @@ mod tests {
         let mut e = entry();
         e["name"] = "   ".into();
         assert!(reason(e).contains("no name"));
+        let mut e = entry();
+        e["folder"] = "f".repeat(MAX_FOLDER_CHARS + 1).into();
+        assert!(reason(e).contains("folder name"));
         let mut e = entry();
         e["engine"] = "oracle".into();
         assert!(reason(e).contains("not a valid connection"));

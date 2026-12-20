@@ -821,6 +821,7 @@ async fn database_pools_per_connection_are_capped() {
                 max_pool_size: 1,
                 ..Default::default()
             },
+            folder: None,
         })
         .unwrap();
     let names: Vec<String> = (0..MAX_MYSQL_POOLS_PER_PROFILE)
@@ -1456,6 +1457,7 @@ async fn one_slow_database_does_not_block_another() {
                 max_pool_size: 1,
                 ..Default::default()
             },
+            folder: None,
         })
         .unwrap();
     let slow = tokio::spawn({

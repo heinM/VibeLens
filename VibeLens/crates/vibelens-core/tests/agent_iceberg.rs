@@ -321,6 +321,7 @@ fn iceberg_profile(
         }),
         redshift: None,
         mysql: Default::default(),
+        folder: None,
     }
 }
 

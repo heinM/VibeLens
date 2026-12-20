@@ -104,6 +104,8 @@ export interface ConnectionProfile {
   redshift?: RedshiftOptions | null;
   /** MySQL settings (Rust always has them; `#[serde(default)]`). Never send null: omit it instead. */
   mysql?: MysqlOptions;
+  /** Sidebar folder this connection is filed under; absent or null: none. Changed with `setProfileFolder`. */
+  folder?: string | null;
 }
 
 /** MySQL connection settings (crates/vibelens-core/src/model/mysql.rs). A MySQL profile also uses

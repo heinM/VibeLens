@@ -870,6 +870,7 @@ mod manager {
                 iceberg: None,
                 redshift: None,
                 mysql: Default::default(),
+                folder: None,
             })
             .unwrap();
         let st = mgr.connect(&p.id).await.unwrap();
@@ -997,6 +998,7 @@ mod manager {
             iceberg: None,
             redshift: None,
             mysql: Default::default(),
+            folder: None,
         };
         // Refused on save …
         let e = store.upsert(p.clone()).unwrap_err();

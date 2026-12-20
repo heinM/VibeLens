@@ -2102,6 +2102,7 @@ mod tests {
             iceberg: None,
             redshift: None,
             mysql: Default::default(),
+            folder: None,
         }
     }
 
