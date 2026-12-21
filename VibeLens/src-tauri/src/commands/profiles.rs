@@ -219,6 +219,18 @@ pub async fn trust_host_key(
     .map_err(err)
 }
 
+/// Files connections under a sidebar folder, or takes them out of one (`folder` null or blank).
+/// Only the folder of each stored profile changes; see `profiles::set_folder`.
+#[tauri::command]
+pub async fn set_profile_folder(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    folder: Option<String>,
+) -> CmdResult<Vec<ConnectionProfile>> {
+    vibelens_core::profiles::set_folder(state.profiles.as_ref(), &ids, folder.as_deref())
+        .map_err(err)
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretStatus {

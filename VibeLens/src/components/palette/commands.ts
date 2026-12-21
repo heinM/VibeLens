@@ -14,6 +14,8 @@ export interface CommandActions {
   newConnection: () => void;
   /** Opens the importer (DataGrip, DBeaver, Azure Data Studio, pgAdmin, pg_service.conf). */
   importConnections?: () => void;
+  /** Opens Export connections (a file to share; it never holds a password or key). */
+  exportConnections?: () => void;
   /** Native picker, then copies the chosen files into the workspace folder. */
   importWorkspaceFiles?: () => void;
   openSettings: () => void;
@@ -28,6 +30,7 @@ export interface CommandActions {
   openErd: (t: ErdTarget) => void;
   /** Users, roles and privileges of a PostgreSQL, MySQL or Redshift connection. */
   openAccess?: (p: ConnectionProfile) => void;
+  openCompare?: () => void;
   clearHistory: () => void;
   /** Iceberg: an empty worksheet bound to this connection. */
   newIcebergQuery?: (p: ConnectionProfile) => void;
@@ -74,6 +77,9 @@ export function buildCommands(env: CommandEnv): PaletteItem[] {
   if (a.importConnections) {
     out.push(cmd("import-connections", "Create", "Import connections…", { icon: "newConnection", run: a.importConnections, search: "import migrate datagrip dbeaver azure data studio pgadmin pg_service switch" }));
   }
+  if (a.exportConnections) {
+    out.push(cmd("export-connections", "Create", "Export connections…", { icon: "newConnection", run: a.exportConnections, search: "export share connections file teammate backup move another machine" }));
+  }
   if (env.hasValkeyProfile) out.push(cmd("new-valkey", "Create", "New Valkey console", { icon: "newTab", run: a.newValkeyConsole, search: "redis cli" }));
 
   if (env.iceberg && a.newIcebergQuery && a.pickIcebergTable) {
@@ -94,6 +100,10 @@ export function buildCommands(env: CommandEnv): PaletteItem[] {
   out.push(cmd("refresh-files", "Database", "Refresh workspace files", { icon: "refresh", run: a.refreshFiles, search: "reload worksheets" }));
   if (a.importWorkspaceFiles) {
     out.push(cmd("import-workspace-files", "Database", "Import files into workspace", { icon: "file", run: a.importWorkspaceFiles, search: "add copy bring worksheets sql file folder open" }));
+  }
+
+  if (a.openCompare && env.profiles.some((p) => p.engine === "postgres")) {
+    out.push(cmd("compare-schemas", "Database", "Compare schemas…", { icon: "schema", run: a.openCompare, search: "diff schema compare migration sync dev prod postgres postgresql difference alter" }));
   }
 
   if (a.openAccess) {

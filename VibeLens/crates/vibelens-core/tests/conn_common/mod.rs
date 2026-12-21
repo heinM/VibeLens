@@ -33,6 +33,7 @@ pub fn pg_profile(name: &str) -> ConnectionProfile {
         iceberg: None,
         redshift: None,
         mysql: Default::default(),
+        folder: None,
     }
 }
 

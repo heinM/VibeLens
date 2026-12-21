@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../../ipc/commands";
 import { useWorkspaceStore, type WorkspaceTab } from "../../store/useWorkspaceStore";
+import { NO_TX, closePrompt, countOpenTransactions } from "../../lib/txState";
+import { useTxStore } from "../../store/useTxStore";
 import { ConfirmDialog } from "../ui";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -10,8 +12,10 @@ const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
  * Unsaved-work protection, UI side.
  * - Reports the number of dirty tabs to Rust, which guards window close and ⌘Q with a native dialog
  *   (see `src-tauri/src/lifecycle.rs`; it works even if this UI has crashed).
+ * - Reports the number of tabs with an open PostgreSQL transaction the same way: quitting rolls them
+ *   back, so the same dialog asks first.
  * - ⌘W (macOS menu → `vg://menu` "close-tab") / Ctrl+W elsewhere closes the active tab, asking first
- *   when it has unsaved changes. It never closes the window.
+ *   when it has unsaved changes or an open transaction. It never closes the window.
  */
 export function CloseGuard() {
   const [closing, setClosing] = useState<WorkspaceTab | null>(null);
@@ -28,12 +32,41 @@ export function CloseGuard() {
     return useWorkspaceStore.subscribe((s) => report(s.tabs));
   }, []);
 
+  // Once, when the UI starts: tell the engine which tabs exist, so that a session kept for a tab
+  // that was not restored (the UI was reloaded while it was open) is released and rolled back.
+  // Only with the restored tab list in hand: an empty list would release every tab's session.
+  useEffect(() => {
+    if (!useWorkspaceStore.persist.hasHydrated()) return;
+    void api.pgTabsSweep(useWorkspaceStore.getState().tabs.map((t) => t.id)).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let last = -1;
+    const report = () => {
+      const n = countOpenTransactions(
+        useWorkspaceStore.getState().tabs.map((t) => t.id),
+        useTxStore.getState().byTab,
+      );
+      if (n === last) return;
+      last = n;
+      void api.appSetOpenTransactions(n).catch(() => {});
+    };
+    report();
+    const offTx = useTxStore.subscribe(report);
+    const offTabs = useWorkspaceStore.subscribe(report);
+    return () => {
+      offTx();
+      offTabs();
+    };
+  }, []);
+
   useEffect(() => {
     const closeActive = () => {
       const ws = useWorkspaceStore.getState();
       const t = ws.activeTab();
       if (!t) return;
-      if (t.dirty) setClosing(t);
+      const tx = useTxStore.getState().byTab[t.id]?.tx ?? NO_TX;
+      if (closePrompt(t.title, t.dirty, tx)) setClosing(t);
       else ws.closeTab(t.id);
     };
     let unlisten: (() => void) | undefined;
@@ -57,18 +90,20 @@ export function CloseGuard() {
     };
   }, []);
 
+  const tx = useTxStore((s) => (closing ? s.byTab[closing.id]?.tx : undefined)) ?? NO_TX;
+  const prompt = closing ? closePrompt(closing.title, closing.dirty, tx) : null;
   return (
     <ConfirmDialog
       open={closing !== null}
-      title="Discard unsaved changes?"
-      confirmText="Discard"
+      title={prompt?.title ?? "Discard unsaved changes?"}
+      confirmText={prompt?.confirmText ?? "Discard"}
       danger
       onCancel={() => setClosing(null)}
       onConfirm={() => {
         if (closing) useWorkspaceStore.getState().closeTab(closing.id);
         setClosing(null);
       }}
-      body={<p>“{closing?.title}” has changes that have not been saved. Closing it will lose them.</p>}
+      body={<p>{prompt?.body}</p>}
     />
   );
 }

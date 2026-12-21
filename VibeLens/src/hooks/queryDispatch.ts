@@ -12,7 +12,7 @@
 // so cancelling is always `pgCancel(queryId)`.
 import type { QueryClient } from "@tanstack/react-query";
 import { api } from "../ipc/commands";
-import type { EngineKind, ErrorPayload, ExecOptions, QueryEvent } from "../ipc/types";
+import type { EngineKind, ErrorPayload, ExecOptions, PgTabArgs, QueryEvent } from "../ipc/types";
 import type { StatementStats } from "./useQueryRunner";
 
 export interface ExecArgs {
@@ -22,6 +22,8 @@ export interface ExecArgs {
   sql: string;
   options?: Partial<ExecOptions>;
   confirmed?: boolean;
+  /** PostgreSQL only: the SQL tab the run comes from (other engines keep no session per tab). */
+  tab?: PgTabArgs;
   onEvent: (ev: QueryEvent) => void;
 }
 
@@ -43,7 +45,7 @@ export function executeOnEngine(engine: EngineKind | null | undefined, args: Exe
     case "mysql":
       return api.myExecute({ profileId: args.profileId, database: args.database, sql: args.sql, options: args.options, confirmed: args.confirmed, onEvent: args.onEvent });
     case "postgres":
-      return api.pgExecute({ profileId: args.profileId, database: args.database, sql: args.sql, options: args.options, confirmed: args.confirmed, onEvent: args.onEvent });
+      return api.pgExecute({ profileId: args.profileId, database: args.database, sql: args.sql, options: args.options, confirmed: args.confirmed, tab: args.tab, onEvent: args.onEvent });
     default: {
       // A new EngineKind must be routed explicitly, never fall through to Postgres.
       const never: never = e;
@@ -61,6 +63,14 @@ export function cancelQuery(queryId: string): Promise<void> {
 /** The `stats` event of a statement, as stored on its result. */
 export function statsFromEvent(ev: Extract<QueryEvent, { type: "stats" }>): StatementStats {
   return { engine: ev.engine, bytesScanned: ev.bytesScanned, costUsdEstimate: ev.costUsdEstimate, engineQueryId: ev.engineQueryId };
+}
+
+/**
+ * True for a run event that says the connection itself changed under the run (it was lost, or lost
+ * and re-opened), so the connection status on screen may no longer be true and is read again.
+ */
+export function touchesConnection(ev: QueryEvent): boolean {
+  return ev.type === "notice" || (ev.type === "failed" && ev.error.code === "not_connected");
 }
 
 export const DDL_TAG = /^(CREATE|ALTER|DROP|COMMENT|TRUNCATE|REFRESH|RENAME)\b/i;

@@ -13,6 +13,11 @@ pub struct ExecOptions {
     pub page_size: usize,
     /// Per-statement `statement_timeout`.
     pub timeout_ms: Option<u64>,
+    /// PostgreSQL: resolve unqualified names in `pg_catalog` only for this run (see
+    /// `pg::masked_tab_run`, the one place that sets it: a run exempt from value masking).
+    /// Never read from the webview.
+    #[serde(skip)]
+    pub names_in_catalog: bool,
 }
 
 impl Default for ExecOptions {
@@ -22,6 +27,7 @@ impl Default for ExecOptions {
             max_rows: 100_000,
             page_size: 500,
             timeout_ms: None,
+            names_in_catalog: false,
         }
     }
 }
@@ -162,6 +168,16 @@ pub enum QueryEvent {
         cost_usd_estimate: Option<f64>,
         engine_query_id: Option<String>,
     },
+    /// Where the SQL tab's session stands after a run (PostgreSQL tab runs only): whether it
+    /// holds a transaction that is still open. Sent just before the terminal event.
+    Transaction {
+        status: TabTx,
+    },
+    /// Something the user should know that is not an error, in plain words (PostgreSQL: "The
+    /// connection was lost and re-opened."). Carries no result data; other engines never send it.
+    Notice {
+        message: String,
+    },
     Finished {
         elapsed_ms: u64,
     },
@@ -169,6 +185,50 @@ pub enum QueryEvent {
         statement_index: Option<usize>,
         error: ErrorPayload,
     },
+}
+
+/// The transaction a SQL tab's kept session is in.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TxState {
+    /// No transaction is open; the tab keeps no session.
+    #[default]
+    None,
+    Open,
+    /// A statement in the transaction failed: everything is refused until it is rolled back.
+    Aborted,
+    /// The session holding the transaction was lost. Nothing in it was committed.
+    Lost,
+}
+
+/// What a SQL tab's session holds ([`QueryEvent::Transaction`], and the tab-status command).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TabTx {
+    pub state: TxState,
+    /// When the transaction was first seen open (milliseconds since the Unix epoch).
+    pub since_ms: Option<u64>,
+    /// A statement, a cancel or a commit is in flight on the session.
+    pub busy: bool,
+    /// How the transaction the tab held before came to an end, when that happened in a run
+    /// that did not finish (it was cancelled, or its session was lost). Without it the tab
+    /// could only guess, and "nothing was committed" would be a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<TxEnd>,
+}
+
+/// See [`TabTx::ended`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum TxEnd {
+    /// A `COMMIT` in the run completed: what came before it is permanent.
+    Committed,
+    /// A `ROLLBACK` in the run completed: nothing was committed.
+    RolledBack,
+    /// A `COMMIT` was in flight when the run stopped: it may or may not have gone through.
+    CommitUnknown,
+    /// The transaction is no longer open and the engine cannot say how it ended.
+    Unknown,
 }
 
 /// Bounded, fully-materialised result (agent tools, tests).

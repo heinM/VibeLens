@@ -821,6 +821,7 @@ async fn database_pools_per_connection_are_capped() {
                 max_pool_size: 1,
                 ..Default::default()
             },
+            folder: None,
         })
         .unwrap();
     let names: Vec<String> = (0..MAX_MYSQL_POOLS_PER_PROFILE)
@@ -1313,6 +1314,7 @@ mod fuzz {
                         max_rows: 2,
                         page_size: 1,
                         read_only: i % 3 == 0,
+                        ..ExecOptions::default()
                     };
                     let _ = h
                         .execute_collect("SELECT 'trigger'", opts, CancellationToken::new())
@@ -1456,6 +1458,7 @@ async fn one_slow_database_does_not_block_another() {
                 max_pool_size: 1,
                 ..Default::default()
             },
+            folder: None,
         })
         .unwrap();
     let slow = tokio::spawn({

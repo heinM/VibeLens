@@ -22,6 +22,8 @@ pub struct AppState {
     pub workspace: Arc<WorkspaceFs>,
     pub agent: Arc<AgentService>,
     pub running_queries: RunningQueries,
+    /// Files picked for a CSV / Parquet import (`commands::data_import`).
+    pub picked_imports: crate::commands::data_import::PickedFiles,
     pub config_dir: PathBuf,
 }
 
@@ -66,6 +68,7 @@ impl AppState {
             workspace,
             agent,
             running_queries: RunningQueries::default(),
+            picked_imports: Default::default(),
             config_dir,
         })
     }

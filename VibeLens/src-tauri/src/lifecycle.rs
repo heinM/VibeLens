@@ -24,6 +24,8 @@ const ID_CLOSE_WINDOW: &str = "vg-close-window";
 #[derive(Default)]
 pub struct Lifecycle {
     unsaved: AtomicUsize,
+    /// SQL tabs that have a transaction open on a PostgreSQL connection.
+    open_transactions: AtomicUsize,
     prompting: AtomicBool,
 }
 
@@ -33,15 +35,37 @@ pub fn app_set_unsaved(state: tauri::State<'_, Lifecycle>, count: usize) {
     state.unsaved.store(count, Ordering::Relaxed);
 }
 
-fn prompt_text(n: usize, verb: &str) -> String {
-    let tabs = if n == 1 {
-        "1 tab has".to_string()
-    } else {
-        format!("{n} tabs have")
+/// Called by the UI whenever the number of tabs with an open transaction changes.
+#[tauri::command]
+pub fn app_set_open_transactions(state: tauri::State<'_, Lifecycle>, count: usize) {
+    state.open_transactions.store(count, Ordering::Relaxed);
+}
+
+fn prompt_text(n: usize, transactions: usize, verb: &str) -> String {
+    let tabs = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 tab {one}")
+        } else {
+            format!("{n} tabs {many}")
+        }
     };
-    format!(
-        "{tabs} unsaved changes. {verb} anyway? The text is restored the next time VibeLens opens (tabs over 1 MiB excepted), but it is not saved to a file."
-    )
+    let unsaved = "The text is restored the next time VibeLens opens (tabs over 1 MiB excepted), but it is not saved to a file.";
+    let rolled_back = "Open transactions are rolled back: nothing in them is committed.";
+    match (n, transactions) {
+        (_, 0) => format!(
+            "{} unsaved changes. {verb} anyway? {unsaved}",
+            tabs(n, "has", "have")
+        ),
+        (0, t) => format!(
+            "{} an open transaction. {verb} anyway? {rolled_back}",
+            tabs(t, "has", "have")
+        ),
+        (n, t) => format!(
+            "{} an open transaction and {} unsaved changes. {verb} anyway? {rolled_back} {unsaved}",
+            tabs(t, "has", "have"),
+            tabs(n, "has", "have")
+        ),
+    }
 }
 
 /// Ask before discarding unsaved tabs; `proceed` runs on confirmation (or immediately when clean).
@@ -52,7 +76,8 @@ fn guard<R: Runtime>(
 ) -> bool {
     let lc = app.state::<Lifecycle>();
     let n = lc.unsaved.load(Ordering::Relaxed);
-    if n == 0 {
+    let transactions = lc.open_transactions.load(Ordering::Relaxed);
+    if n == 0 && transactions == 0 {
         proceed();
         return false;
     }
@@ -62,11 +87,19 @@ fn guard<R: Runtime>(
     }
     let handle = app.clone();
     app.dialog()
-        .message(prompt_text(n, verb))
-        .title("Unsaved changes")
+        .message(prompt_text(n, transactions, verb))
+        .title(if transactions > 0 {
+            "Open transactions"
+        } else {
+            "Unsaved changes"
+        })
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
-            format!("{verb} without saving"),
+            if transactions > 0 {
+                format!("{verb} and roll back")
+            } else {
+                format!("{verb} without saving")
+            },
             "Cancel".into(),
         ))
         .show(move |ok| {
@@ -192,9 +225,25 @@ mod tests {
     #[test]
     fn wording() {
         assert_eq!(
-            prompt_text(1, "Quit"),
+            prompt_text(1, 0, "Quit"),
             "1 tab has unsaved changes. Quit anyway? The text is restored the next time VibeLens opens (tabs over 1 MiB excepted), but it is not saved to a file."
         );
-        assert!(prompt_text(3, "Close").starts_with("3 tabs have"));
+        assert!(prompt_text(3, 0, "Close").starts_with("3 tabs have"));
+    }
+
+    #[test]
+    fn open_transactions_are_named_and_said_to_be_rolled_back() {
+        assert_eq!(
+            prompt_text(0, 1, "Quit"),
+            "1 tab has an open transaction. Quit anyway? Open transactions are rolled back: nothing in them is committed."
+        );
+        let both = prompt_text(1, 2, "Close");
+        assert!(
+            both.starts_with(
+                "2 tabs have an open transaction and 1 tab has unsaved changes. Close anyway?"
+            ),
+            "{both}"
+        );
+        assert!(both.contains("rolled back") && both.contains("not saved to a file"));
     }
 }

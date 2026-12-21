@@ -6,6 +6,7 @@ pub mod agent;
 pub mod app;
 pub mod aws;
 pub mod connections;
+pub mod data_import;
 pub mod files;
 pub mod iceberg;
 pub mod import;

@@ -8,6 +8,7 @@
 mod services;
 
 mod conn_common;
+mod relay;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -843,4 +844,516 @@ async fn conn_postgres_idle_reaper_releases_sessions_but_stays_connected() {
     l.profiles.delete(&p.id).unwrap();
     assert_eq!(l.mgr.reap_idle().await, 1);
     assert!(l.mgr.status().is_empty());
+}
+
+// ---- Postgres: a lost route is dialed again, and nothing is sent twice --------------------------
+
+/// Stands in for the SSH tunnel provider: every `open` is a fresh relay to the real server.
+#[derive(Default)]
+struct RelayTunnels {
+    opened: std::sync::Mutex<Vec<(Arc<relay::Relay>, tokio_util::sync::CancellationToken)>>,
+    /// The bastion cannot be reached any more.
+    down: std::sync::atomic::AtomicBool,
+    /// `open` waits here (a tunnel that takes forever to come up).
+    hang: std::sync::atomic::AtomicBool,
+}
+
+impl RelayTunnels {
+    fn count(&self) -> usize {
+        self.opened.lock().unwrap().len()
+    }
+    fn relay(&self, i: usize) -> Arc<relay::Relay> {
+        self.opened.lock().unwrap()[i].0.clone()
+    }
+    fn token(&self, i: usize) -> tokio_util::sync::CancellationToken {
+        self.opened.lock().unwrap()[i].1.clone()
+    }
+}
+
+#[async_trait]
+impl TunnelProvider for RelayTunnels {
+    async fn open(&self, _: &str, _: &TunnelConfig, host: &str, port: u16) -> Result<TunnelHandle> {
+        use std::sync::atomic::Ordering;
+        while self.hang.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Tunnel("cannot reach the bastion".into()));
+        }
+        let relay = Arc::new(relay::Relay::start(format!("{host}:{port}")).await);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let local_addr = relay.addr;
+        self.opened.lock().unwrap().push((relay, cancel.clone()));
+        Ok(TunnelHandle { local_addr, cancel })
+    }
+}
+
+fn tunneled_pg(d: &Dsn) -> ConnectionProfile {
+    let mut p = pg_profile_for(d);
+    p.tunnel = Some(TunnelConfig::Ssh {
+        host: "bastion.example".into(),
+        port: 22,
+        username: "ops".into(),
+        auth: SshAuth::Agent,
+        known_host_fingerprint: None,
+    });
+    p.pg.connect_timeout_secs = 3;
+    p
+}
+
+async fn pg_stream(mgr: &ConnectionManager, id: &str, sql: &str) -> Vec<QueryEvent> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let run = mgr.pg_execute_stream(
+        pg_run(id, sql),
+        tokio_util::sync::CancellationToken::new(),
+        tx,
+    );
+    let collect = async {
+        let mut v = Vec::new();
+        while let Some(e) = rx.recv().await {
+            v.push(e);
+        }
+        v
+    };
+    let ((), evs) = tokio::join!(run, collect);
+    let terminal =
+        |e: &QueryEvent| matches!(e, QueryEvent::Finished { .. } | QueryEvent::Failed { .. });
+    assert_eq!(evs.iter().filter(|e| terminal(e)).count(), 1, "{evs:?}");
+    assert!(terminal(evs.last().unwrap()), "{evs:?}");
+    assert!(
+        evs.iter()
+            .filter(|e| matches!(e, QueryEvent::Started { .. }))
+            .count()
+            <= 1,
+        "{evs:?}"
+    );
+    evs
+}
+
+fn pg_run<'a>(id: &'a str, sql: &'a str) -> vibelens_core::connections::PgRun<'a> {
+    vibelens_core::connections::PgRun {
+        profile_id: id,
+        database: None,
+        query_id: "q".into(),
+        sql,
+        opts: ExecOptions::default(),
+        tab: None,
+    }
+}
+
+fn pg_notices(evs: &[QueryEvent]) -> usize {
+    evs.iter()
+        .filter(|e| matches!(e, QueryEvent::Notice { .. }))
+        .count()
+}
+
+fn live_tunneled(d: &Dsn) -> (Live, Arc<RelayTunnels>) {
+    let tunnels = Arc::new(RelayTunnels::default());
+    let l = live(
+        StaticCreds {
+            username: Some(d.user.clone()),
+            password: Some(d.password.clone()),
+        },
+        tunnels.clone(),
+        None,
+    );
+    (l, tunnels)
+}
+
+#[tokio::test]
+async fn conn_postgres_a_dead_tunnel_is_reopened_by_the_next_query() {
+    let Some(d) = pg_dsn() else {
+        services::skip("pg", "VG_TEST_PG is not set");
+        return;
+    };
+    let (l, tunnels) = live_tunneled(&d);
+    let p = l.profiles.upsert(tunneled_pg(&d)).unwrap();
+    let evs = pg_stream(&l.mgr, &p.id, "SELECT 1").await;
+    assert!(
+        matches!(evs.last(), Some(QueryEvent::Finished { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(tunnels.count(), 1);
+
+    // The SSH session ends and the provider notices (its token fires, the local port closes).
+    tunnels.relay(0).close();
+    tunnels.token(0).cancel();
+    let evs = pg_stream(&l.mgr, &p.id, "SELECT 2").await;
+    assert!(
+        matches!(evs.last(), Some(QueryEvent::Finished { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(tunnels.count(), 2, "a new tunnel was opened");
+    let st = l
+        .mgr
+        .status()
+        .into_iter()
+        .find(|s| s.profile_id == p.id)
+        .unwrap();
+    assert_eq!(st.state, ConnectionState::Connected);
+}
+
+#[tokio::test]
+async fn conn_postgres_a_lost_route_is_dialed_again_and_the_statement_runs_once() {
+    let Some(d) = pg_dsn() else {
+        services::skip("pg", "VG_TEST_PG is not set");
+        return;
+    };
+    let (l, tunnels) = live_tunneled(&d);
+    let p = l.profiles.upsert(tunneled_pg(&d)).unwrap();
+    let seq = format!(
+        "vl_route_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..10]
+    );
+    let evs = pg_stream(&l.mgr, &p.id, &format!("CREATE SEQUENCE {seq}")).await;
+    assert!(
+        matches!(evs.last(), Some(QueryEvent::Finished { .. })),
+        "{evs:?}"
+    );
+
+    // The route goes away and nobody is told: sessions drop, the local port refuses.
+    tunnels.relay(0).close();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t0 = std::time::Instant::now();
+    let evs = pg_stream(&l.mgr, &p.id, &format!("SELECT nextval('{seq}')")).await;
+    assert!(
+        matches!(evs.last(), Some(QueryEvent::Finished { .. })),
+        "{evs:?}"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    assert_eq!(
+        tunnels.count(),
+        2,
+        "the connection was dialed again, tunnel included"
+    );
+    assert!(pg_notices(&evs) >= 1, "the user is told: {evs:?}");
+    let rows: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e {
+            QueryEvent::Rows { rows, .. } => Some(rows.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(rows.len(), 1, "{evs:?}");
+    assert!(
+        rows[0][0] == serde_json::json!(1) || rows[0][0] == serde_json::json!("1"),
+        "nextval ran exactly once: {rows:?}"
+    );
+    let evs = pg_stream(&l.mgr, &p.id, &format!("DROP SEQUENCE {seq}")).await;
+    assert!(
+        matches!(evs.last(), Some(QueryEvent::Finished { .. })),
+        "{evs:?}"
+    );
+}
+
+#[tokio::test]
+async fn conn_postgres_an_unreachable_server_fails_plainly_and_the_status_says_so() {
+    let Some(d) = pg_dsn() else {
+        services::skip("pg", "VG_TEST_PG is not set");
+        return;
+    };
+    let (l, tunnels) = live_tunneled(&d);
+    let p = l.profiles.upsert(tunneled_pg(&d)).unwrap();
+    pg_stream(&l.mgr, &p.id, "SELECT 1").await;
+    tunnels.relay(0).close();
+    tunnels
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t0 = std::time::Instant::now();
+    let evs = pg_stream(&l.mgr, &p.id, "SELECT 2").await;
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    match evs.last() {
+        Some(QueryEvent::Failed { error, .. }) => {
+            assert!(
+                error.message.contains("cannot reach the bastion"),
+                "{error:?}"
+            )
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    let st = l
+        .mgr
+        .status()
+        .into_iter()
+        .find(|s| s.profile_id == p.id)
+        .unwrap();
+    assert_eq!(st.state, ConnectionState::Error, "{st:?}");
+
+    // The network comes back: the next query connects again without any other step.
+    tunnels
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let evs = pg_stream(&l.mgr, &p.id, "SELECT 3").await;
+    assert!(
+        matches!(evs.last(), Some(QueryEvent::Finished { .. })),
+        "{evs:?}"
+    );
+    let st = l
+        .mgr
+        .status()
+        .into_iter()
+        .find(|s| s.profile_id == p.id)
+        .unwrap();
+    assert_eq!(st.state, ConnectionState::Connected);
+}
+
+#[tokio::test]
+async fn conn_postgres_cancel_works_while_the_connection_is_still_being_opened() {
+    let Some(d) = pg_dsn() else {
+        services::skip("pg", "VG_TEST_PG is not set");
+        return;
+    };
+    let (l, tunnels) = live_tunneled(&d);
+    let p = l.profiles.upsert(tunneled_pg(&d)).unwrap();
+    tunnels
+        .hang
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let task = {
+        let (mgr, id, cancel) = (l.mgr.clone(), p.id.clone(), cancel.clone());
+        tokio::spawn(async move {
+            mgr.pg_execute_stream(pg_run(&id, "SELECT 1"), cancel, tx)
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t0 = std::time::Instant::now();
+    cancel.cancel();
+    let ev = rx.recv().await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        t0.elapsed()
+    );
+    match ev {
+        Some(QueryEvent::Failed { error, .. }) => assert_eq!(error.code, "cancelled"),
+        other => panic!("expected Failed(cancelled), got {other:?}"),
+    }
+    task.await.unwrap();
+    tunnels
+        .hang
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+// ---- Postgres: a tab's kept transaction and the life of the connection -------------------------
+
+async fn pg_tab_stream(
+    mgr: &ConnectionManager,
+    id: &str,
+    sql: &str,
+    expect_open: bool,
+) -> Vec<QueryEvent> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let mut run = pg_run(id, sql);
+    run.tab = Some(vibelens_core::pg::PgTab {
+        key: "tab-1".into(),
+        manual: true,
+        expect_open,
+        alongside: false,
+    });
+    let run = mgr.pg_execute_stream(run, tokio_util::sync::CancellationToken::new(), tx);
+    let collect = async {
+        let mut v = Vec::new();
+        while let Some(e) = rx.recv().await {
+            v.push(e);
+        }
+        v
+    };
+    let ((), evs) = tokio::join!(run, collect);
+    evs
+}
+
+fn pg_tx_state(evs: &[QueryEvent]) -> Option<TxState> {
+    evs.iter().rev().find_map(|e| match e {
+        QueryEvent::Transaction { status } => Some(status.state),
+        _ => None,
+    })
+}
+
+fn pg_failure(evs: &[QueryEvent]) -> String {
+    match evs.last() {
+        Some(QueryEvent::Failed { error, .. }) => error.message.clone(),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+async fn pg_scalar(mgr: &ConnectionManager, id: &str, sql: &str) -> serde_json::Value {
+    pg_stream(mgr, id, sql)
+        .await
+        .iter()
+        .find_map(|e| match e {
+            QueryEvent::Rows { rows, .. } => rows.first().and_then(|r| r.first()).cloned(),
+            _ => None,
+        })
+        .expect("a row")
+}
+
+#[tokio::test]
+async fn conn_postgres_disconnect_ends_a_tabs_transaction_and_the_tab_is_told() {
+    let Some(d) = pg_dsn() else {
+        services::skip("pg", "VG_TEST_PG is not set");
+        return;
+    };
+    let l = live(
+        StaticCreds {
+            username: Some(d.user.clone()),
+            password: Some(d.password.clone()),
+        },
+        Arc::new(NoTunnels),
+        None,
+    );
+    let p = l.profiles.upsert(pg_profile_for(&d)).unwrap();
+    let table = format!("vl_tx_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+
+    // Asking about a tab never opens a connection.
+    assert_eq!(
+        l.mgr.pg_tab_status(&p.id, None, "tab-1").state,
+        TxState::None
+    );
+    assert!(
+        l.mgr
+            .status()
+            .iter()
+            .all(|s| s.profile_id != p.id || s.state != ConnectionState::Connected)
+    );
+
+    pg_stream(&l.mgr, &p.id, &format!("CREATE TABLE {table} (n int)")).await;
+    let evs = pg_tab_stream(
+        &l.mgr,
+        &p.id,
+        &format!("INSERT INTO {table} VALUES (1)"),
+        false,
+    )
+    .await;
+    assert_eq!(pg_tx_state(&evs), Some(TxState::Open), "{evs:?}");
+    assert_eq!(
+        l.mgr.pg_tab_status(&p.id, None, "tab-1").state,
+        TxState::Open
+    );
+
+    l.mgr.disconnect(&p.id).await.unwrap();
+    assert_eq!(
+        l.mgr.pg_tab_status(&p.id, None, "tab-1").state,
+        TxState::None
+    );
+    let err = l
+        .mgr
+        .pg_tab_end(&p.id, None, "tab-1", true)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("nothing in it was committed"),
+        "{err}"
+    );
+    // The tab still believes it has a transaction: its next run reconnects, and is refused there.
+    let evs = pg_tab_stream(
+        &l.mgr,
+        &p.id,
+        &format!("INSERT INTO {table} VALUES (2)"),
+        true,
+    )
+    .await;
+    assert!(
+        pg_failure(&evs).contains("nothing in it was committed"),
+        "{evs:?}"
+    );
+    assert_eq!(pg_tx_state(&evs), Some(TxState::Lost));
+    let n = pg_scalar(
+        &l.mgr,
+        &p.id,
+        &format!("SELECT count(*)::int4 FROM {table}"),
+    )
+    .await;
+    assert_eq!(
+        n,
+        serde_json::json!(0),
+        "neither insert was committed or re-run"
+    );
+
+    // Releasing a tab's session rolls back and frees it.
+    pg_tab_stream(
+        &l.mgr,
+        &p.id,
+        &format!("INSERT INTO {table} VALUES (3)"),
+        false,
+    )
+    .await;
+    l.mgr.pg_tab_release(&p.id, None, "tab-1");
+    assert_eq!(
+        l.mgr.pg_tab_status(&p.id, None, "tab-1").state,
+        TxState::None
+    );
+    // Commit through the manager.
+    pg_tab_stream(
+        &l.mgr,
+        &p.id,
+        &format!("INSERT INTO {table} VALUES (4)"),
+        false,
+    )
+    .await;
+    assert_eq!(
+        l.mgr
+            .pg_tab_end(&p.id, None, "tab-1", true)
+            .await
+            .unwrap()
+            .state,
+        TxState::None
+    );
+    let n = pg_scalar(
+        &l.mgr,
+        &p.id,
+        &format!("SELECT count(*)::int4 FROM {table}"),
+    )
+    .await;
+    assert_eq!(n, serde_json::json!(1));
+    pg_stream(&l.mgr, &p.id, &format!("DROP TABLE {table}")).await;
+}
+
+#[tokio::test]
+async fn conn_postgres_a_redial_never_carries_on_a_lost_transaction() {
+    let Some(d) = pg_dsn() else {
+        services::skip("pg", "VG_TEST_PG is not set");
+        return;
+    };
+    let (l, tunnels) = live_tunneled(&d);
+    let p = l.profiles.upsert(tunneled_pg(&d)).unwrap();
+    let table = format!("vl_tx_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+    pg_stream(&l.mgr, &p.id, &format!("CREATE TABLE {table} (n int)")).await;
+    let evs = pg_tab_stream(
+        &l.mgr,
+        &p.id,
+        &format!("INSERT INTO {table} VALUES (1)"),
+        false,
+    )
+    .await;
+    assert_eq!(pg_tx_state(&evs), Some(TxState::Open), "{evs:?}");
+
+    // The route dies under the open transaction.
+    tunnels.relay(0).close();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let evs = pg_tab_stream(
+        &l.mgr,
+        &p.id,
+        &format!("INSERT INTO {table} VALUES (2)"),
+        true,
+    )
+    .await;
+    assert!(
+        pg_failure(&evs).contains("nothing in it was committed"),
+        "{evs:?}"
+    );
+    assert_eq!(pg_tx_state(&evs), Some(TxState::Lost));
+    // An ordinary query afterwards reconnects (new tunnel) and shows nothing was written.
+    let n = pg_scalar(
+        &l.mgr,
+        &p.id,
+        &format!("SELECT count(*)::int4 FROM {table}"),
+    )
+    .await;
+    assert_eq!(n, serde_json::json!(0));
+    assert_eq!(tunnels.count(), 2);
+    pg_stream(&l.mgr, &p.id, &format!("DROP TABLE {table}")).await;
 }

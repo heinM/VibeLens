@@ -23,6 +23,8 @@ interface UIState {
   settingsOpen: boolean;
   /** Import connections from DataGrip, DBeaver, Azure Data Studio, pgAdmin, pg_service.conf. */
   importOpen: boolean;
+  /** The "Export connections" dialog. */
+  exportOpen: boolean;
   theme: "dark" | "light";
   /** null until the user picks one on first launch. */
   aiMode: AiMode | null;
@@ -34,6 +36,7 @@ interface UIState {
   closeWizard: () => void;
   setSettingsOpen: (open: boolean) => void;
   setImportOpen: (open: boolean) => void;
+  setExportOpen: (open: boolean) => void;
   setTheme: (t: "dark" | "light") => void;
   setAiMode: (mode: AiMode) => void;
 }
@@ -46,6 +49,7 @@ export const useUIStore = create<UIState>((set) => ({
   wizard: { open: false, editingProfileId: null },
   settingsOpen: false,
   importOpen: false,
+  exportOpen: false,
   theme: "dark",
   aiMode: null,
 
@@ -58,6 +62,7 @@ export const useUIStore = create<UIState>((set) => ({
   closeWizard: () => set({ wizard: { open: false, editingProfileId: null } }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
   setImportOpen: (importOpen) => set({ importOpen }),
+  setExportOpen: (exportOpen) => set({ exportOpen }),
   setTheme: (theme) => {
     document.documentElement.classList.toggle("dark", theme === "dark");
     document.documentElement.classList.toggle("light", theme === "light");

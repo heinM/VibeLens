@@ -13,18 +13,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::PgHandle;
 use super::codec::CellValue;
-use super::connect::{Object, Shared};
-use super::error::{is_connection_lost, map_pg_error, map_pool_error};
+use super::connect::{LIVENESS_TIMEOUT, Object, Shared};
+use super::error::{error_chain, is_connection_lost, map_pg_error};
 use crate::error::{CoreError, ErrorPayload, Result};
 use crate::model::*;
 
 /// `progress` value meaning "no statement started yet".
-const NO_STATEMENT: usize = usize::MAX;
-const TX_CLEAN: u8 = 0;
+pub(super) const NO_STATEMENT: usize = usize::MAX;
+pub(super) const TX_CLEAN: u8 = 0;
 /// A multi-command string ran through the simple protocol; we cannot tell what it left behind.
-const TX_MAYBE: u8 = 1;
+pub(super) const TX_MAYBE: u8 = 1;
 /// The script issued its own `BEGIN` and has not ended it.
-const TX_OPEN: u8 = 2;
+pub(super) const TX_OPEN: u8 = 2;
 
 /// How a run ended (the terminal event is sent by the caller).
 pub(super) enum End {
@@ -35,9 +35,24 @@ pub(super) enum End {
     },
     /// The result receiver went away; nobody is listening for a terminal event.
     Gone,
+    /// No session could be obtained, so nothing was sent to the server. The connection manager
+    /// may dial the connection again (new tunnel, new credentials) and run the script there.
+    Unsent(CoreError),
 }
 
-enum Outcome {
+/// What the user reads when a dead session was replaced on the way to running their statement.
+pub(crate) const REOPENED_NOTICE: &str = "The connection was lost and re-opened.";
+
+/// The error for a statement whose session died after the statement was sent.
+fn lost_mid_statement(e: &tokio_postgres::Error) -> CoreError {
+    CoreError::NotConnected(format!(
+        "The connection was lost while the statement was running. It may or may not have \
+         completed, so it was not sent again; check before you re-run it. ({})",
+        error_chain(e)
+    ))
+}
+
+pub(super) enum Outcome {
     Done,
     Failed {
         statement_index: Option<usize>,
@@ -76,7 +91,11 @@ enum Stop {
 
 impl From<tokio_postgres::Error> for Stop {
     fn from(e: tokio_postgres::Error) -> Self {
-        Stop::Failed(map_pg_error(&e))
+        if is_connection_lost(&e) {
+            Stop::Failed(lost_mid_statement(&e))
+        } else {
+            Stop::Failed(map_pg_error(&e))
+        }
     }
 }
 
@@ -273,7 +292,7 @@ fn counts_rows(tag: &str) -> bool {
 }
 
 /// Statements that would end or reconfigure the transaction we use to enforce read-only mode.
-fn is_tx_control(sql: &str) -> bool {
+pub(super) fn is_tx_control(sql: &str) -> bool {
     let w = leading_words(&normalise(sql), 3);
     let first = w.first().map(String::as_str).unwrap_or("");
     let second = w.get(1).map(String::as_str).unwrap_or("");
@@ -289,7 +308,7 @@ fn is_tx_control(sql: &str) -> bool {
 }
 
 /// Does this statement (run in autocommit) open or close an explicit transaction?
-fn tx_effect(sql: &str) -> Option<u8> {
+pub(super) fn tx_effect(sql: &str) -> Option<u8> {
     let w = leading_words(&normalise(sql), 5);
     // `COMMIT [WORK | TRANSACTION] AND CHAIN` and `ROLLBACK [WORK | TRANSACTION] TO ...`.
     let mut rest = w.iter().skip(1).map(String::as_str);
@@ -336,6 +355,39 @@ fn column_meta(st: &tokio_postgres::Statement) -> Vec<ColumnMeta> {
             type_oid: c.type_().oid(),
         })
         .collect()
+}
+
+/// Sends a `COMMIT` that the server will answer with `ROLLBACK` (see `run_script`), and
+/// reports it as that.
+async fn run_doomed_commit(
+    client: &Client,
+    st: &tokio_postgres::Statement,
+    idx: usize,
+    tx: &mpsc::Sender<QueryEvent>,
+) -> std::result::Result<bool, Stop> {
+    let t0 = Instant::now();
+    let no_params: [&(dyn ToSql + Sync); 0] = [];
+    client.execute_raw(st, no_params.iter().copied()).await?;
+    emit(
+        tx,
+        QueryEvent::StatementDone {
+            statement_index: idx,
+            command_tag: Some("ROLLBACK".into()),
+            rows_affected: None,
+            row_count: 0,
+            truncated: false,
+            elapsed_ms: elapsed_ms(t0),
+        },
+    )
+    .await?;
+    emit(
+        tx,
+        QueryEvent::Notice {
+            message: COMMIT_ROLLED_BACK.into(),
+        },
+    )
+    .await?;
+    Ok(false)
 }
 
 /// Runs one prepared statement and streams its result. `Ok(true)` means the result was cut off
@@ -645,19 +697,47 @@ fn not_run_after_truncation(truncated: usize, total: usize, max_rows: usize) -> 
 }
 
 /// Everything `run_script` needs besides the connection and the statements.
-struct ScriptCtx<'a> {
-    opts: &'a ExecOptions,
-    timeout_ms: Option<u64>,
-    tx: &'a mpsc::Sender<QueryEvent>,
-    progress: &'a AtomicUsize,
-    txstate: &'a AtomicU8,
+pub(super) struct ScriptCtx<'a> {
+    pub opts: &'a ExecOptions,
+    pub timeout_ms: Option<u64>,
+    pub tx: &'a mpsc::Sender<QueryEvent>,
+    pub progress: &'a AtomicUsize,
+    pub txstate: &'a AtomicU8,
     /// Refuse transaction-control statements by their text (always `true` outside tests).
-    lexical_tx_control: bool,
+    pub lexical_tx_control: bool,
     /// The endpoint refuses `BEGIN`/`COMMIT`/`ROLLBACK` (pg-proxy shunt mode).
-    no_transactions: bool,
+    pub no_transactions: bool,
+    /// Open a transaction after the setup and before the first statement (a tab in manual
+    /// commit mode whose session has none open). Never set for read-only runs.
+    pub begin: bool,
+    /// A transaction left open when the script ends is the caller's to keep (a tab's session,
+    /// see `session`), not an error to roll back.
+    pub keep_tx: bool,
+    /// The session is in an aborted transaction, which refuses the setup like everything else
+    /// but `ROLLBACK`. The timeout a previous run set on this kept session still applies.
+    pub skip_setup: bool,
+    /// Manual commit: nothing may become permanent except by a commit. When a statement of
+    /// the script ends the transaction and more follow, a new one is opened for them; and a
+    /// string of several commands, inside which that cannot be done, is refused.
+    pub manual: bool,
 }
 
-async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>) -> Outcome {
+/// Said when `COMMIT` is sent in a failed transaction: the server rolls back and answers
+/// `ROLLBACK`, and so does the run.
+const COMMIT_ROLLED_BACK: &str = "COMMIT was answered with ROLLBACK: a statement in this transaction had failed, so the server rolled the transaction back. Nothing in it was committed.";
+
+/// The statement asks the server to commit the open transaction (`COMMIT`, `END`).
+pub(super) fn commits(sql: &str) -> bool {
+    let w = leading_words(&normalise(sql), 2);
+    matches!(w.first().map(String::as_str), Some("COMMIT" | "END"))
+        && w.get(1).map(String::as_str) != Some("PREPARED")
+}
+
+pub(super) async fn run_script(
+    client: &Client,
+    statements: &[String],
+    ctx: &ScriptCtx<'_>,
+) -> Outcome {
     let ScriptCtx {
         opts,
         timeout_ms,
@@ -666,6 +746,10 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
         txstate,
         lexical_tx_control,
         no_transactions,
+        begin,
+        keep_tx,
+        skip_setup,
+        manual,
     } = *ctx;
     let fail = |statement_index: Option<usize>, error: CoreError| Outcome::Failed {
         statement_index,
@@ -679,6 +763,37 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
             fail(None, map_pg_error(e))
         }
     };
+    // The setup round trip doubles as the liveness check: it is never the user's statement, so
+    // a session that does not answer it (a socket the network silently dropped) is replaced.
+    let silent = || {
+        Outcome::Stale(CoreError::NotConnected(
+            "the database session did not answer".into(),
+        ))
+    };
+    // A run that is exempt from value masking because its text only names catalogs (see
+    // `masked_tab_run`): the text is only as good as the names resolve. A role or database
+    // default `search_path` can put a schema of the user's before `pg_catalog`, and a table
+    // called `pg_roles` in it would be read in the catalog's place, unmasked. So for this run
+    // names resolve in `pg_catalog` first and nowhere else but `pg_temp`, which is listed so
+    // that it comes last instead of its implicit first place. It is part of the setup, in the
+    // same round trip: if it cannot be applied the run fails before the statement is sent.
+    // The session reset that follows every run undoes it (`RESET ALL`).
+    //
+    // Never on a tab's own session, where the user's earlier statements have run and the
+    // setting would outlive the run: such a run is not exempt in the first place.
+    if opts.names_in_catalog && (keep_tx || skip_setup) {
+        return fail(
+            None,
+            CoreError::Other(
+                "a run that reads catalogs unmasked cannot use a tab's own session".into(),
+            ),
+        );
+    }
+    let pin = |local: bool| match (opts.names_in_catalog, local) {
+        (false, _) => "",
+        (true, false) => "; SET search_path = pg_catalog, pg_temp",
+        (true, true) => "; SET LOCAL search_path = pg_catalog, pg_temp",
+    };
     // Read-only without a transaction: each statement's implicit transaction is read-only
     // because the session default says so (server-enforced), checked after every statement.
     let ro_session = opts.read_only && no_transactions;
@@ -691,18 +806,25 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
     let mut ro_tx_start: Option<String> = None;
     if ro_session {
         let t = timeout_ms.map_or_else(|| "DEFAULT".to_string(), |ms| ms.to_string());
-        let setup = format!("SET default_transaction_read_only = on; SET statement_timeout = {t}");
-        if let Err(e) = client.batch_execute(&setup).await {
-            return setup_failed(&e);
+        let setup = format!(
+            "SET default_transaction_read_only = on; SET statement_timeout = {t}{}",
+            pin(false)
+        );
+        match tokio::time::timeout(LIVENESS_TIMEOUT, client.batch_execute(&setup)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return setup_failed(&e),
+            Err(_) => return silent(),
         }
     } else if opts.read_only {
         let t = timeout_ms.map_or_else(|| "DEFAULT".to_string(), |ms| ms.to_string());
         let setup = format!(
-            "BEGIN READ ONLY; SET LOCAL statement_timeout = {t}; \
-             SELECT pg_catalog.transaction_timestamp()::text"
+            "BEGIN READ ONLY; SET LOCAL statement_timeout = {t}{}; \
+             SELECT pg_catalog.transaction_timestamp()::text",
+            pin(true)
         );
-        match client.simple_query(&setup).await {
-            Ok(msgs) => {
+        match tokio::time::timeout(LIVENESS_TIMEOUT, client.simple_query(&setup)).await {
+            Err(_) => return silent(),
+            Ok(Ok(msgs)) => {
                 ro_tx_start = msgs.iter().rev().find_map(|m| match m {
                     SimpleQueryMessage::Row(r) => r.get(0).map(str::to_owned),
                     _ => None,
@@ -714,17 +836,28 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
                     );
                 }
             }
-            Err(e) => return setup_failed(&e),
+            Ok(Err(e)) => return setup_failed(&e),
         }
-    } else {
+    } else if !skip_setup {
         // `SET ... = DEFAULT` rather than `RESET ...`: same effect, but pg-proxy skips `SET`
         // statements while it would send a `RESET` to its LLM analysis on every run.
-        let setup = timeout_ms.map_or_else(
+        let mut setup = timeout_ms.map_or_else(
             || "SET statement_timeout = DEFAULT".to_string(),
             |ms| format!("SET statement_timeout = {ms}"),
         );
-        if let Err(e) = client.batch_execute(&setup).await {
-            return setup_failed(&e);
+        setup.push_str(pin(false));
+        match tokio::time::timeout(LIVENESS_TIMEOUT, client.batch_execute(&setup)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return setup_failed(&e),
+            Err(_) => return silent(),
+        }
+        if begin {
+            // Still not the user's statement: a session that dies here is replaced.
+            match tokio::time::timeout(LIVENESS_TIMEOUT, client.batch_execute("BEGIN")).await {
+                Ok(Ok(())) => txstate.store(TX_OPEN, Ordering::SeqCst),
+                Ok(Err(e)) => return setup_failed(&e),
+                Err(_) => return silent(),
+            }
         }
     }
 
@@ -748,9 +881,27 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
                 ),
             );
         }
+        // On a tab's session a COMMIT can meet a transaction that a statement of an earlier
+        // run left failed. The server then rolls back and answers ROLLBACK; the driver passes
+        // on no command tag, so the server is asked first what the COMMIT is about to do.
+        let doomed = keep_tx
+            && commits(stmt)
+            && matches!(
+                super::session::probe(client).await,
+                super::session::Probe::Aborted
+            );
         let mut simple = false;
         let result = match client.prepare(stmt).await {
+            Ok(st) if doomed => run_doomed_commit(client, &st, idx, tx).await,
             Ok(st) => run_prepared(client, stmt, &st, idx, opts, tx).await,
+            Err(e) if manual && is_multi_command_error(&e) => {
+                return fail(
+                    Some(idx),
+                    CoreError::Invalid(
+                        "This statement holds several commands that could not be told apart, so it would be sent as one string. In manual commit mode that is refused: a COMMIT inside it would let the commands after it become permanent on their own. Run the commands one by one, or switch the tab to auto-commit.".into(),
+                    ),
+                );
+            }
             // Several commands in one string (the splitter could not separate them). Never done
             // in read-only mode: a simple-protocol string could contain its own COMMIT.
             Err(e) if !opts.read_only && is_multi_command_error(&e) => {
@@ -783,6 +934,15 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
                     && let Some(state) = tx_effect(stmt)
                 {
                     txstate.store(state, Ordering::SeqCst);
+                    // Manual commit: what follows the script's own COMMIT or ROLLBACK must
+                    // not run outside a transaction, where every statement commits by itself.
+                    if manual && state == TX_CLEAN && idx + 1 < statements.len() {
+                        match client.batch_execute("BEGIN").await {
+                            Ok(()) => txstate.store(TX_OPEN, Ordering::SeqCst),
+                            // Never `Stale`: statements of the user's have run already.
+                            Err(e) => return fail(Some(idx + 1), map_pg_error(&e)),
+                        }
+                    }
                 }
             }
             Err(Stop::Failed(e)) => return fail(Some(idx), e),
@@ -829,6 +989,9 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
         }
         return Outcome::Done;
     }
+    if keep_tx {
+        return Outcome::Done;
+    }
     match txstate.load(Ordering::SeqCst) {
         TX_OPEN => fail(
             None,
@@ -855,14 +1018,14 @@ async fn run_script(client: &Client, statements: &[String], ctx: &ScriptCtx<'_>)
 /// task aborted), the connection may be mid-statement or inside a transaction the script opened.
 /// Dropping the guard then takes the connection out of the pool for good and, best effort, asks
 /// the server to cancel whatever it is still running.
-struct PooledConn {
+pub(super) struct PooledConn {
     obj: Option<Object>,
     shared: Arc<Shared>,
-    token: CancelToken,
+    pub(super) token: CancelToken,
 }
 
 impl PooledConn {
-    fn new(obj: Object, shared: Arc<Shared>) -> Self {
+    pub(super) fn new(obj: Object, shared: Arc<Shared>) -> Self {
         let token = obj.cancel_token();
         Self {
             obj: Some(obj),
@@ -871,7 +1034,7 @@ impl PooledConn {
         }
     }
 
-    fn client(&self) -> Option<&Client> {
+    pub(super) fn client(&self) -> Option<&Client> {
         self.obj.as_ref().map(|o| &o.client)
     }
 
@@ -879,7 +1042,7 @@ impl PooledConn {
     /// The reset runs in the background, so it adds nothing to the caller's latency; the next
     /// checkout waits for it only if it arrives sooner. Advisory locks, temp tables and `SET`s
     /// are released now rather than whenever the connection is next used.
-    fn release(mut self) {
+    pub(super) fn release(mut self) {
         let Some(mut obj) = self.obj.take() else {
             return;
         };
@@ -891,6 +1054,10 @@ impl PooledConn {
                         Ok(()) => obj.reset_done = true,
                         Err(e) => {
                             tracing::debug!(error = %e, "discarding pooled connection");
+                            if obj.client.is_closed() {
+                                // Lost, not merely refused: the next run says so.
+                                shared.reopened.store(true, Ordering::SeqCst);
+                            }
                             drop(Object::take(obj));
                         }
                     }
@@ -902,7 +1069,7 @@ impl PooledConn {
     }
 
     /// Removes the connection from the pool and closes it.
-    fn discard(mut self) {
+    pub(super) fn discard(mut self) {
         if let Some(obj) = self.obj.take() {
             drop(Object::take(obj));
         }
@@ -924,7 +1091,7 @@ impl PooledConn {
     }
 
     /// Best-effort `ROLLBACK`; `true` when the session is known to be idle afterwards.
-    async fn rollback(&self) -> bool {
+    pub(super) async fn rollback(&self) -> bool {
         match self.client() {
             Some(c) => rollback(c).await,
             None => false,
@@ -989,11 +1156,19 @@ impl PgHandle {
             let obj: Object = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return End::Failed { statement_index: None, error: CoreError::Cancelled },
-                r = self.pool.get() => match r {
+                r = self.checkout() => match r {
                     Ok(c) => c,
-                    Err(e) => return End::Failed { statement_index: None, error: map_pool_error(e) },
+                    Err(e) => return End::Unsent(e),
                 },
             };
+            // A dead session was replaced on the way here (by the pool, or by the retry below).
+            if self.shared.reopened.swap(false, Ordering::SeqCst) {
+                let _ = tx
+                    .send(QueryEvent::Notice {
+                        message: REOPENED_NOTICE.into(),
+                    })
+                    .await;
+            }
             let conn = PooledConn::new(obj, Arc::clone(&self.shared));
             let progress = AtomicUsize::new(NO_STATEMENT);
             let txstate = AtomicU8::new(TX_CLEAN);
@@ -1006,6 +1181,10 @@ impl PgHandle {
                 txstate: &txstate,
                 lexical_tx_control,
                 no_transactions,
+                begin: false,
+                keep_tx: false,
+                skip_setup: false,
+                manual: false,
             };
             let outcome = {
                 let Some(client) = conn.client() else {
@@ -1026,10 +1205,11 @@ impl PgHandle {
 
             return match outcome {
                 None => {
-                    // The query future was cancelled mid-protocol: ask the server to stop it, then
-                    // discard the connection so a late cancel can never hit someone else's query.
-                    self.shared.cancel_backend(conn.token.clone()).await;
-                    conn.discard();
+                    // The query future was cancelled mid-protocol. Control goes back to the user
+                    // now: dropping the guard asks the server to stop the statement in the
+                    // background (bounded, so a dead network cannot hold anything up) and then
+                    // closes the session, so a late cancel can never hit someone else's query.
+                    drop(conn);
                     End::Failed {
                         statement_index: current,
                         error: CoreError::Cancelled,
@@ -1037,15 +1217,13 @@ impl PgHandle {
                 }
                 Some(Outcome::Stale(error)) => {
                     conn.discard();
+                    self.shared.mark_lost();
                     if stale_retries < STALE_RETRIES {
                         stale_retries += 1;
                         tracing::info!(error = %error, "pooled Postgres connection was dead; retrying on a fresh one");
                         continue;
                     }
-                    End::Failed {
-                        statement_index: None,
-                        error,
-                    }
+                    End::Unsent(error)
                 }
                 Some(Outcome::Done) => {
                     conn.release();
@@ -1098,6 +1276,19 @@ impl PgHandle {
                 }) => {
                     // Every error path leaves the session idle or loses the connection. The pool's
                     // reset on the next checkout is the backstop for what this cannot see.
+                    // The session died under the statement: the others in the pool that have not
+                    // answered since are suspect too.
+                    // (The driver may not have noticed yet; the error already says so.)
+                    if matches!(error, CoreError::NotConnected(_))
+                        || conn.client().is_none_or(Client::is_closed)
+                    {
+                        self.shared.mark_lost();
+                        conn.discard();
+                        return End::Failed {
+                            statement_index,
+                            error,
+                        };
+                    }
                     let tx_dirty = txstate.load(Ordering::SeqCst) != TX_CLEAN;
                     let clean = if opts.read_only && no_transactions && !tx_dirty {
                         conn.clear_read_only_session().await
@@ -1166,10 +1357,64 @@ impl PgHandle {
                 error: ErrorPayload::from(&error),
             },
             End::Gone => return Ok(()),
+            End::Unsent(error) => QueryEvent::Failed {
+                statement_index: None,
+                error: ErrorPayload::from(&error),
+            },
         };
         // If the receiver vanished between the last event and now there is nobody to tell.
         let _ = tx.send(terminal).await;
         Ok(())
+    }
+
+    /// [`execute_stream`](Self::execute_stream) for a caller that can open the connection again:
+    /// `Some(error)` means no session could be obtained, **nothing was sent to the server** and
+    /// no terminal event was emitted, so the same script may be run on a freshly dialed handle.
+    /// `announce` sends `Started` (off for that second attempt).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_stream_unsent(
+        &self,
+        query_id: String,
+        sql: &str,
+        opts: &ExecOptions,
+        cancel: &CancellationToken,
+        tx: &mpsc::Sender<QueryEvent>,
+        announce: bool,
+        tab: Option<&super::PgTab>,
+    ) -> Option<CoreError> {
+        let statements = split_script(sql);
+        if announce
+            && tx
+                .send(QueryEvent::Started {
+                    query_id,
+                    statement_count: statements.len(),
+                })
+                .await
+                .is_err()
+        {
+            return None;
+        }
+        let t0 = Instant::now();
+        let end = match tab {
+            Some(tab) => self.run_tab(&statements, opts, cancel, tx, tab).await,
+            None => self.run(&statements, opts, cancel, tx).await,
+        };
+        let terminal = match end {
+            End::Finished => QueryEvent::Finished {
+                elapsed_ms: elapsed_ms(t0),
+            },
+            End::Failed {
+                statement_index,
+                error,
+            } => QueryEvent::Failed {
+                statement_index,
+                error: ErrorPayload::from(&error),
+            },
+            End::Gone => return None,
+            End::Unsent(error) => return Some(error),
+        };
+        let _ = tx.send(terminal).await;
+        None
     }
 
     /// Bounded, materialised execution: the result of the last statement that returns rows
@@ -1209,7 +1454,7 @@ impl PgHandle {
             End::Finished => collected
                 .into_result()
                 .ok_or_else(|| CoreError::Other("no statement produced a result".into())),
-            End::Failed { error, .. } => Err(error),
+            End::Failed { error, .. } | End::Unsent(error) => Err(error),
             End::Gone => Err(CoreError::Other("result collector went away".into())),
         }
     }

@@ -25,6 +25,8 @@ mod codec;
 mod connect;
 mod error;
 mod exec;
+mod import;
+mod session;
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -42,6 +44,14 @@ use connect::{Object, PgManager, Pool, Shared};
 use error::{map_pg_error, map_pool_error};
 
 pub use codec::numeric_to_string;
+pub(crate) use exec::REOPENED_NOTICE;
+pub use import::{
+    DEFAULT_BATCH_ROWS, ImportColumn, ImportPlan, ImportSql, NewColumn, RowBatches, allowed_type,
+    import_guard, import_sql,
+};
+pub use session::{
+    COMMIT_GUARD, MANUAL_UNAVAILABLE, PgTab, commit_guard_reason, masked_tab_run, script_commits,
+};
 
 /// Checks a capitec/pg-proxy health listener: `GET <health_url>/ready` must answer 200.
 /// 503 means the proxy runs but its database backend is unhealthy.
@@ -104,6 +114,13 @@ pub struct PgHandle {
     created: Instant,
     last_used_ms: AtomicU64,
     active: AtomicUsize,
+    /// Sessions kept by SQL tabs while they have a transaction open (see [`session`]).
+    tabs: std::sync::Mutex<session::TabSessions>,
+    /// Tab runs in flight on a session of their own (not on a kept one).
+    tab_running: AtomicUsize,
+    /// For background work that must outlive the call that started it (a cancel on a kept
+    /// session).
+    me: std::sync::Weak<PgHandle>,
 }
 
 /// Marks the handle busy while an operation is in flight so the idle reaper never closes a
@@ -131,6 +148,10 @@ impl PgHandle {
             server_version: OnceLock::new(),
             full_reset: AtomicBool::new(true),
             reset_authorization: AtomicBool::new(true),
+            suspect_before: std::sync::Mutex::new(None),
+            reopened: AtomicBool::new(false),
+            connected_once: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
         });
         let pool = Pool::builder(PgManager::new(Arc::clone(&shared)))
             .max_size(max_size)
@@ -144,12 +165,15 @@ impl PgHandle {
             .runtime(Runtime::Tokio1)
             .build()
             .map_err(|e| CoreError::Other(format!("cannot build connection pool: {e}")))?;
-        let handle = Arc::new(PgHandle {
+        let handle = Arc::new_cyclic(|me| PgHandle {
             shared,
             pool,
             created: Instant::now(),
             last_used_ms: AtomicU64::new(0),
             active: AtomicUsize::new(0),
+            tabs: std::sync::Mutex::new(session::TabSessions::default()),
+            tab_running: AtomicUsize::new(0),
+            me: me.clone(),
         });
         handle.touch();
 
@@ -195,7 +219,8 @@ impl PgHandle {
 
     /// Seconds since the pool was last used (idle reaper). Always 0 while an operation runs.
     pub fn idle_secs(&self) -> u64 {
-        if self.active.load(Ordering::SeqCst) > 0 {
+        // A tab with an open transaction is using the connection even while nothing runs.
+        if self.active.load(Ordering::SeqCst) > 0 || self.kept_sessions() > 0 {
             return 0;
         }
         let now = self.elapsed_ms();
@@ -213,13 +238,28 @@ impl PgHandle {
         n
     }
 
+    /// Sessions kept by SQL tabs for an open transaction.
+    pub fn kept_sessions(&self) -> usize {
+        self.tabs.lock().unwrap_or_else(|e| e.into_inner()).count()
+    }
+
     /// Server sessions currently open (idle in the pool or in use).
     pub fn open_sessions(&self) -> usize {
         self.pool.status().size
     }
 
+    /// A new session could not be opened although the pool had been working: the route to the
+    /// server (SSH tunnel, VPN) is gone. The connection manager replaces such a handle, which
+    /// re-opens the tunnel, instead of handing it out again.
+    pub fn is_broken(&self) -> bool {
+        self.shared.broken.load(Ordering::SeqCst)
+    }
+
     /// Closes the pool; idle connections are dropped, and later calls fail with `NotConnected`.
     pub async fn close(&self) {
+        // Sessions kept by tabs are closed, which ends their transactions on the server; the
+        // tabs find out from their next status check or run.
+        self.tabs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pool.close();
     }
 
@@ -240,7 +280,23 @@ impl PgHandle {
     /// Checks a connection out of the pool (creating one, with fresh credentials, if needed).
     async fn client(&self) -> Result<(Object, ActivityGuard<'_>)> {
         let guard = self.activity();
-        let obj = self.pool.get().await.map_err(map_pool_error)?;
+        let obj = self.checkout().await?;
         Ok((obj, guard))
+    }
+
+    /// One session from the pool. A dead one is replaced on the way (see `PgManager::recycle`).
+    async fn checkout(&self) -> Result<Object> {
+        self.pool.get().await.map_err(|e| {
+            // The pool gave up waiting for a new session to open (the connect future is
+            // dropped, so `create` never returns its error): the route is gone here too.
+            if matches!(
+                e,
+                deadpool::managed::PoolError::Timeout(deadpool::managed::TimeoutType::Create)
+            ) && self.shared.connected_once.load(Ordering::SeqCst)
+            {
+                self.shared.broken.store(true, Ordering::SeqCst);
+            }
+            map_pool_error(e)
+        })
     }
 }

@@ -10,10 +10,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { splitStatements } from "../components/editor/sqlSplit";
 import { asError } from "../ipc/commands";
-import type { Cell, ColumnMeta, EngineKind, Environment, ErrorPayload, ExecOptions, QueryEvent } from "../ipc/types";
+import type { Cell, ColumnMeta, EngineKind, Environment, ErrorPayload, ExecOptions, PgTabArgs, QueryEvent, TabTx } from "../ipc/types";
 import { stripErrorDetail } from "../lib/sqlIntel/redact";
 import { useHistoryStore, type HistoryInput } from "../store/useHistoryStore";
-import { DDL_TAG, cancelQuery, executeOnEngine, invalidateAfterDdl, statsFromEvent } from "./queryDispatch";
+import { showToast } from "../components/grid/toast";
+import { DDL_TAG, cancelQuery, executeOnEngine, invalidateAfterDdl, statsFromEvent, touchesConnection } from "./queryDispatch";
+import { STATUS_KEY } from "./useConnectionStatus";
 
 export type ResultStatus = "running" | "done" | "error";
 
@@ -59,6 +61,9 @@ export interface RunArgs {
   sql: string;
   options?: Partial<ExecOptions>;
   confirmed?: boolean;
+  /** PostgreSQL SQL tabs: the tab the run belongs to, and where its transaction state is reported. */
+  tab?: PgTabArgs;
+  onTransaction?: (status: TabTx) => void;
 }
 
 export interface QueryRunner {
@@ -159,6 +164,9 @@ export function useQueryRunner(): QueryRunner {
   const tokenRef = useRef(0);
   const frameRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  /** The run (token) whose terminal event has arrived; its id must not be picked up afterwards. */
+  const endedRef = useRef(0);
+  const onTransactionRef = useRef<((status: TabTx) => void) | null>(null);
 
   const [version, setVersion] = useState(0);
   const [runId, setRunId] = useState(0);
@@ -232,7 +240,15 @@ export function useQueryRunner(): QueryRunner {
   const handleEvent = useCallback(
     (token: number, ev: QueryEvent) => {
       if (token !== tokenRef.current) return; // stale stream from a previous run
+      if (touchesConnection(ev)) void qc.invalidateQueries({ queryKey: STATUS_KEY });
       switch (ev.type) {
+        case "notice":
+          // Not part of any result: the run carries on (on a new session) and still ends normally.
+          showToast({ title: ev.message, tone: "info" });
+          return;
+        case "transaction":
+          onTransactionRef.current?.(ev.status);
+          return;
         case "started": {
           queryIdRef.current = ev.queryId;
           setStatementCount(ev.statementCount);
@@ -281,6 +297,7 @@ export function useQueryRunner(): QueryRunner {
           break;
         }
         case "finished": {
+          endedRef.current = token;
           queryIdRef.current = null;
           setTotalElapsedMs(ev.elapsedMs);
           setRunning(false);
@@ -292,6 +309,7 @@ export function useQueryRunner(): QueryRunner {
           return;
         }
         case "failed": {
+          endedRef.current = token;
           queryIdRef.current = null;
           if (ev.statementIndex !== null) {
             patchMeta(ev.statementIndex, { status: "error", error: ev.error, rowCount: getRows(ev.statementIndex).length });
@@ -346,19 +364,26 @@ export function useQueryRunner(): QueryRunner {
         stmtStart: performance.now(),
         recorded: false,
       };
+      onTransactionRef.current = args.onTransaction ?? null;
       setRunId(token);
       setRunning(true);
       bumpNow();
       try {
-        // The queryId also arrives as the first `started` event, which is what cancel() uses.
-        await executeOnEngine(engine, {
+        const queryId = await executeOnEngine(engine, {
           profileId: args.profileId,
           database: args.database,
           sql: args.sql,
           options: args.options,
           confirmed: args.confirmed,
+          tab: engine === "postgres" ? args.tab : undefined,
           onEvent: (ev) => handleEvent(token, ev),
         });
+        // The id is known before the first event: PostgreSQL returns it while the connection is
+        // still being opened, so Cancel works then too (`started` only comes once it is open).
+        if (token === tokenRef.current && endedRef.current !== token && queryIdRef.current === null) {
+          queryIdRef.current = queryId;
+          if (cancelWantedRef.current) void cancelQuery(queryId).catch(() => undefined);
+        }
         return null;
       } catch (e) {
         if (token !== tokenRef.current) return null;

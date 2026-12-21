@@ -14,6 +14,10 @@ import { WS_FILES_KEY } from "../../hooks/useWorkspaceFiles";
 import { Button, ConfirmDialog, IconButton } from "../ui";
 import { cn } from "../../lib/cn";
 import { ResultsPanel } from "../grid/ResultsPanel";
+import { useTabTransaction } from "../../hooks/useTabTransaction";
+import { TxBanner, TxControls } from "./TxControls";
+import { SideRunPane, SideRunStrip } from "./SideRuns";
+import { addSideRun, alongsideBlocked, removeSideRun, shownAfterClose, type SideRun } from "../../lib/sideRuns";
 import { MOD } from "../ui/platform";
 import { layoutStorage, panelStyle } from "../layout/storage";
 import { consumeAutoRun, consumeAutoRunReadOnly } from "./autoRun";
@@ -47,6 +51,9 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
   const status = useConnectionStatus(tab.profileId);
   const connect = useConnect();
   const runner = useQueryRunner();
+  // PostgreSQL only: the commit mode and the transaction this tab's session holds. Keyed by the
+  // tab's own database value, the one its runs are sent with.
+  const txn = useTabTransaction(tab.id, profile, tab.database, runner.running);
   const updateTab = useWorkspaceStore((s) => s.updateTab);
   const saveTab = useWorkspaceStore((s) => s.saveTab);
   const syncTab = useWorkspaceStore((s) => s.syncTab);
@@ -122,11 +129,12 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
         sql,
         options: { readOnly: ro },
         confirmed: opts.confirmed,
+        ...txn.runArgs(),
       });
       if (err?.code === "confirm_required") setPending({ sql, message: err.message, readOnly: opts.readOnly });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [profile, status?.state, tab.database, isIce, readOnly, runner.run, connect.mutateAsync],
+    [profile, status?.state, tab.database, isIce, readOnly, runner.run, connect.mutateAsync, txn.runArgs],
   );
 
   // One run at a time: a repeated Cmd+Enter must not re-send a write or orphan the running query.
@@ -176,6 +184,40 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
     },
     [execute, track, dialect, canExplain, isMysql],
   );
+
+  // Runs started alongside the main one (PostgreSQL, auto-commit): each has its own session and result.
+  const [sideRuns, setSideRuns] = useState<SideRun[]>([]);
+  const [shownRun, setShownRun] = useState<number | null>(null);
+  const [sideRunning, setSideRunning] = useState<Record<number, boolean>>({});
+  const sideSeq = useRef(0);
+  const sideCancels = useRef(new Map<number, () => void>());
+  const onSideRunning = useCallback((id: number, on: boolean) => setSideRunning((m) => (m[id] === on ? m : { ...m, [id]: on })), []);
+  const setSideCancel = useCallback((id: number, cancel: (() => void) | null) => {
+    if (cancel) sideCancels.current.set(id, cancel);
+    else sideCancels.current.delete(id);
+  }, []);
+  const alongsideWhyNot = alongsideBlocked({ engine: profile?.engine, mode: txn.mode, tx: txn.tx, open: sideRuns.length });
+  // A deliberate, separate action: a repeated Run or Cmd+Enter still never starts a second query.
+  const runAlongside = useCallback(() => {
+    if (alongsideWhyNot) return void setNotice({ tone: "info", text: alongsideWhyNot });
+    const ed = editorRef.current;
+    const r = ed ? runnableAtCursor(ed, dialect) : null;
+    if (!r) return void setLocalError({ code: "empty", message: "There is nothing to run at the cursor." });
+    const id = ++sideSeq.current;
+    setSideRuns((runs) => addSideRun(runs, id, r.sql, readOnly));
+    setShownRun(id);
+  }, [alongsideWhyNot, dialect, readOnly]);
+  const closeSideRun = useCallback((id: number) => {
+    setSideRuns((runs) => removeSideRun(runs, id));
+    setShownRun((s) => shownAfterClose(s, id));
+    setSideRunning(({ [id]: _gone, ...rest }) => rest);
+  }, []);
+  // The tab now points somewhere else: results of the old connection's side runs go with it.
+  useEffect(() => {
+    setSideRuns([]);
+    setShownRun(null);
+    setSideRunning({});
+  }, [tab.profileId, tab.database]);
 
   const runScript = useCallback(
     (readOnlyOnce = false) => {
@@ -333,9 +375,23 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
         <TargetPicker tab={tab} />
         <div className="mx-1 h-5 w-px bg-border" aria-hidden />
         {running ? (
-          <Button size="sm" variant="danger" onClick={runner.cancel} aria-label="Cancel running query">
-            <Square className="size-3 fill-current" /> Cancel
-          </Button>
+          <>
+            <Button size="sm" variant="danger" onClick={runner.cancel} aria-label="Cancel running query">
+              <Square className="size-3 fill-current" /> Cancel
+            </Button>
+            {profile?.engine === "postgres" && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={runAlongside}
+                title={alongsideWhyNot ?? "Run the statement at the cursor now, alongside the query that is still running. It gets its own session and its own result."}
+                aria-label="Run alongside the running query"
+                className={alongsideWhyNot ? "opacity-60" : undefined}
+              >
+                <Play className="size-3" /> <span className="hidden @[900px]:inline">Run alongside</span>
+              </Button>
+            )}
+          </>
         ) : (
           <div className="inline-flex shrink-0">
             <button
@@ -412,6 +468,7 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
           {readOnly ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
           <span className="hidden @[1040px]:inline">Read-only</span>
         </button>
+        <TxControls t={txn} isProd={isProd} profileName={profile?.name} onError={setLocalError} />
         <div className="ml-auto flex items-center gap-1">
           {aiEnabled && aiOff && (
             <span className="inline-flex h-7 items-center gap-1.5 px-2 text-xs text-muted" title={AI_OFF_HINT} aria-label={AI_OFF_HINT}>
@@ -443,6 +500,7 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
           </Button>
         </div>
       </div>
+      <TxBanner t={txn} />
       {menu && <DropdownMenu anchor={menu.anchor} items={menuItems} onClose={() => setMenu(null)} width={menu.kind === "run" ? 300 : 320} />}
 
       <div className="min-h-0 flex-1">
@@ -491,8 +549,36 @@ export function SqlTabPane({ tab, active }: { tab: WorkspaceTab; active: boolean
           </Panel>
           <Separator className="vg-sep" />
           <Panel style={panelStyle} id="results" minSize={80} defaultSize="55%">
-            <div className="h-full bg-bg">
-              <ResultsPanel runner={runner} localError={localError} context={{ sql: ranSql, active, profileId: tab.profileId, database, name: profile?.name, textPlan: ranTextPlan, dialect }} />
+            <div className="flex h-full flex-col bg-bg">
+              {sideRuns.length > 0 && (
+                <SideRunStrip
+                  runs={sideRuns}
+                  shown={shownRun}
+                  running={sideRunning}
+                  mainRunning={running}
+                  onShow={setShownRun}
+                  onCancel={(id) => sideCancels.current.get(id)?.()}
+                  onClose={closeSideRun}
+                />
+              )}
+              <div className={cn("min-h-0 flex-1", shownRun !== null && "hidden")}>
+                <ResultsPanel runner={runner} localError={localError} context={{ sql: ranSql, active: active && shownRun === null, profileId: tab.profileId, database, name: profile?.name, textPlan: ranTextPlan, dialect }} />
+              </div>
+              {profile &&
+                sideRuns.map((r) => (
+                  <div key={r.id} className={cn("min-h-0 flex-1", shownRun !== r.id && "hidden")}>
+                    <SideRunPane
+                      run={r}
+                      visible={shownRun === r.id}
+                      tabId={tab.id}
+                      profile={profile}
+                      database={tab.database}
+                      context={{ sql: r.sql, active, profileId: tab.profileId, database, name: profile.name, textPlan: false, dialect }}
+                      onRunning={onSideRunning}
+                      cancelRef={setSideCancel}
+                    />
+                  </div>
+                ))}
             </div>
           </Panel>
         </Group>

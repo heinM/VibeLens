@@ -32,6 +32,7 @@ pub mod remote;
 pub mod sql;
 pub mod tls;
 pub mod token;
+pub mod transfer;
 pub mod tunnel;
 pub mod valkey;
 pub mod vault;
@@ -47,3 +48,8 @@ mod test_services;
 
 #[cfg(test)]
 mod access_statements_test;
+
+#[cfg(test)]
+mod compare_masking_test;
+#[cfg(test)]
+mod permissions_masking_test;

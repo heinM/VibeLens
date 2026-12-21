@@ -506,6 +506,7 @@ impl IcebergHandle {
                 max_rows: 1,
                 page_size: 1,
                 timeout_ms: Some(30_000),
+                names_in_catalog: false,
             };
             t.execute_collect("SELECT 1", opts).await?;
         }

@@ -16,6 +16,8 @@ export const api = {
   sqlClassify: (sql: string, engine?: T.EngineKind) => invoke<T.SqlClassification>("sql_classify", { sql, engine: engine ?? null }),
   /** Number of tabs with unsaved changes; Rust guards window close / quit while it is > 0. */
   appSetUnsaved: (count: number) => invoke<void>("app_set_unsaved", { count }),
+  /** Number of tabs with an open transaction; the same guard asks before quitting while it is > 0. */
+  appSetOpenTransactions: (count: number) => invoke<void>("app_set_open_transactions", { count }),
 
   // profiles
   listProfiles: () => invoke<T.ConnectionProfile[]>("list_profiles"),
@@ -64,6 +66,11 @@ export const api = {
   /** Native open dialog; null when cancelled. */
   importChooseFile: () => invoke<T.ImportReport | null>("import_choose_file"),
   importText: (text: string) => invoke<T.ImportReport>("import_text", { text }),
+  /** Writes the chosen connections (null: all) to a file the user picks. Rust reads the profiles
+   *  and builds the file; the vault is never read, so no secret is written. null = cancelled. */
+  /** Files connections under a sidebar folder (null: out of any folder). Only the folder changes. */
+  setProfileFolder: (ids: string[], folder: string | null) => invoke<T.ConnectionProfile[]>("set_profile_folder", { ids, folder }),
+  exportConnections: (ids: string[] | null) => invoke<T.ExportConnectionsResult | null>("export_connections", { ids }),
   importSave: (selections: { profile: T.ConnectionProfile; source: T.ImportSource | null }[]) =>
     invoke<T.ImportSaveResult>("import_save", { selections }),
 
@@ -95,6 +102,8 @@ export const api = {
     sql: string;
     options?: Partial<T.ExecOptions>;
     confirmed?: boolean;
+    /** The SQL tab the run comes from, so its session can be kept while a transaction is open. */
+    tab?: T.PgTabArgs;
     onEvent: (ev: T.QueryEvent) => void;
   }) => {
     const ch = new Channel<T.QueryEvent>();
@@ -106,10 +115,54 @@ export const api = {
       sql: args.sql,
       options,
       confirmed: args.confirmed ?? false,
+      tab: args.tab ?? null,
       onEvent: ch,
     });
   },
   pgCancel: (queryId: string) => invoke<void>("pg_cancel", { queryId }),
+
+  // import a CSV or Parquet file into a table
+  /** Native Open dialog; null if cancelled. The path stays in Rust. */
+  dataImportPick: () => invoke<T.PickedImportFile | null>("data_import_pick"),
+  /** Reads the whole file once: columns, inferred types, first rows, row count. */
+  dataImportInspect: (token: string, csv: T.ImportCsvOptions | null) => invoke<T.ImportInspection>("data_import_inspect", { token, csv }),
+  /** The SQL an import would run (validated in Rust), for review. Runs nothing. */
+  pgImportSql: (plan: T.ImportPlan) => invoke<T.ImportSql>("pg_import_sql", { plan }),
+  /**
+   * Loads the file in one transaction; resolves with the run id (cancel with pgCancel). Rejects with
+   * "confirm_required" on a production connection unless `confirmed`, like any other write.
+   */
+  pgImportRun: (args: {
+    profileId: string;
+    database: string | null;
+    token: string;
+    csv: T.ImportCsvOptions | null;
+    plan: T.ImportPlan;
+    confirmed?: boolean;
+    onEvent: (ev: T.ImportEvent) => void;
+  }) => {
+    const ch = new Channel<T.ImportEvent>();
+    ch.onmessage = args.onEvent;
+    return invoke<string>("pg_import_run", {
+      profileId: args.profileId,
+      database: args.database,
+      token: args.token,
+      csv: args.csv,
+      plan: args.plan,
+      readOnly: false,
+      confirmed: args.confirmed ?? false,
+      onEvent: ch,
+    });
+  },
+  /** What the SQL tab `key` holds on this connection. Never connects. */
+  pgTabStatus: (profileId: string, database: string | null, key: string) => invoke<T.TabTx>("pg_tab_status", { profileId, database, key }),
+  /** Commits or rolls back the tab's open transaction. A commit on production needs `confirmed`. */
+  pgTabEnd: (args: { profileId: string; database: string | null; key: string; commit: boolean; confirmed?: boolean }) =>
+    invoke<T.TabTx>("pg_tab_end", { profileId: args.profileId, database: args.database, key: args.key, commit: args.commit, confirmed: args.confirmed ?? false }),
+  /** Sent once when the UI starts: `keys` are the tabs that exist. Sessions kept for any other tab are released. */
+  pgTabsSweep: (keys: string[]) => invoke<number>("pg_tabs_sweep", { keys }),
+  /** The tab is closing or leaving the connection: its kept session is released (an open transaction is rolled back). */
+  pgTabRelease: (profileId: string, database: string | null, key: string) => invoke<void>("pg_tab_release", { profileId, database, key }),
   /** Tables + columns + indexes + FKs for a database (optionally one schema). Cache it: see lib/schemaCache.ts. */
   pgSchemaMetadata: (profileId: string, database: string | null, schema?: string | null, maxTables?: number) =>
     invoke<T.SchemaMetadata>("pg_schema_metadata", { profileId, database, schema: schema ?? null, maxTables: maxTables ?? null }),
@@ -198,6 +251,12 @@ export const api = {
   // files
   /** Native Save dialog, then writes the file. Resolves to the saved path, or null if cancelled. */
   exportFile: (suggestedName: string, contents: string) => invoke<string | null>("export_file", { suggestedName, contents }),
+  /**
+   * Writes the rows the grid holds as a Parquet file (encoded in Rust) where the user chooses; null if
+   * cancelled. The rows are sent as they are, masked markers included: Rust never has the real values.
+   */
+  exportParquet: (suggestedName: string, columns: T.ColumnMeta[], rows: T.Cell[][]) =>
+    invoke<T.ParquetExported | null>("export_parquet", { suggestedName, columns, rows }),
 
   // valkey
   vkServerInfo: (profileId: string) => invoke<T.ValkeyServerInfo>("vk_server_info", { profileId }),

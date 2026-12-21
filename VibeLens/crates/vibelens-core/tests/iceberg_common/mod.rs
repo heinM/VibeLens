@@ -105,6 +105,7 @@ pub fn base_profile(id: &str, options: IcebergOptions) -> ConnectionProfile {
         iceberg: Some(options),
         redshift: None,
         mysql: Default::default(),
+        folder: None,
     }
 }
 

@@ -1597,6 +1597,7 @@ mod tests {
             }),
             redshift: None,
             mysql: Default::default(),
+            folder: None,
         };
         assert!(!ProfileFacts::from(&p).athena);
         p.iceberg.as_mut().unwrap().query_engine = IcebergQueryEngine::Athena {
@@ -1891,6 +1892,7 @@ mod tests {
             iceberg: None,
             redshift: None,
             mysql: Default::default(),
+            folder: None,
         };
         assert_eq!(ProfileFacts::from(&p).database.as_deref(), Some("shop"));
         p.engine = EngineKind::Valkey;
@@ -2163,6 +2165,7 @@ mod tests {
             iceberg: None,
             redshift: Some(opts.clone()),
             mysql: Default::default(),
+            folder: None,
         };
         let f = ProfileFacts::from(&p);
         assert_eq!(f.database.as_deref(), Some("analytics"));

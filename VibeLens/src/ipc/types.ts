@@ -104,6 +104,8 @@ export interface ConnectionProfile {
   redshift?: RedshiftOptions | null;
   /** MySQL settings (Rust always has them; `#[serde(default)]`). Never send null: omit it instead. */
   mysql?: MysqlOptions;
+  /** Sidebar folder this connection is filed under; absent or null: none. Changed with `setProfileFolder`. */
+  folder?: string | null;
 }
 
 /** MySQL connection settings (crates/vibelens-core/src/model/mysql.rs). A MySQL profile also uses
@@ -120,7 +122,8 @@ export interface MysqlOptions {
 }
 
 // ---------- import ----------
-export type ImportSource = "dataGrip" | "dBeaver" | "azureDataStudio" | "pgAdmin" | "pgService";
+/** `vibeLens`: a connections file written by VibeLens's own Export connections. */
+export type ImportSource = "dataGrip" | "dBeaver" | "azureDataStudio" | "pgAdmin" | "pgService" | "vibeLens";
 
 export interface ImportCandidate {
   source: ImportSource;
@@ -143,6 +146,14 @@ export interface ImportReport {
   candidates: ImportCandidate[];
   skipped: SkippedEntry[];
   error: string | null;
+}
+
+/** What `export_connections` wrote. The file holds settings only, never a secret. */
+export interface ExportConnectionsResult {
+  path: string;
+  exported: number;
+  /** Connections that were not written, with the reason. */
+  leftOut: SkippedEntry[];
 }
 
 export interface ImportSaveResult {
@@ -380,6 +391,38 @@ export interface MaskedCell {
 /** int8/numeric/money arrive as strings; bytea as {$bytes, len}; json as embedded JSON; an oversized value as a `TruncatedCell`; masked personal data as a `MaskedCell`. */
 export type Cell = null | boolean | number | string | { $bytes: string; len: number } | TruncatedCell | MaskedCell | unknown[] | Record<string, unknown>;
 
+/** The transaction a SQL tab's kept PostgreSQL session is in. */
+export type TxState = "none" | "open" | "aborted" | "lost";
+
+export interface TabTx {
+  state: TxState;
+  /** When the transaction was first seen open (ms since the Unix epoch). */
+  sinceMs: number | null;
+  /** A statement, a cancel or a commit is in flight on the session. */
+  busy: boolean;
+  /**
+   * How the transaction the tab held before ended, when that happened in a run that did not finish
+   * (it was cancelled, or its session was lost). Absent when there is nothing to add.
+   */
+  ended?: TxEnd | null;
+}
+
+/**
+ * `committed`: a COMMIT in the run completed. `rolledBack`: a ROLLBACK did. `commitUnknown`: a COMMIT
+ * was in flight when the run stopped and may or may not have gone through. `unknown`: the transaction
+ * is no longer open and the engine cannot say how it ended.
+ */
+export type TxEnd = "committed" | "rolledBack" | "commitUnknown" | "unknown";
+
+/** The SQL tab a PostgreSQL run comes from. */
+export interface PgTabArgs {
+  key: string;
+  manual: boolean;
+  expectOpen: boolean;
+  /** A run started next to the tab's main one: its own session, never kept for a transaction. */
+  alongside?: boolean;
+}
+
 export type QueryEvent =
   | { type: "started"; queryId: string; statementCount: number }
   | { type: "columns"; statementIndex: number; columns: ColumnMeta[] }
@@ -401,6 +444,10 @@ export type QueryEvent =
       costUsdEstimate: number | null;
       engineQueryId: string | null;
     }
+  /** PostgreSQL tab runs: what the tab's session holds after the run. Sent just before the terminal event. */
+  | { type: "transaction"; status: TabTx }
+  /** Something to tell the user that is not an error (PostgreSQL: the connection was lost and re-opened). */
+  | { type: "notice"; message: string }
   | { type: "finished"; elapsedMs: number }
   | { type: "failed"; statementIndex: number | null; error: ErrorPayload };
 
@@ -705,4 +752,73 @@ export interface AppInfo {
   workspaceDir: string;
   /** `touchId`: an encrypted file on a Mac, unlocked with Touch ID once per launch. */
   vaultBackend: "keychain" | "touchId" | "memory";
+  /** Whether this build can write Parquet files; the export menu hides the option when it cannot. */
+  parquetExport?: boolean;
+}
+
+/** A file picked for import. The path stays in Rust; the webview holds only this token. */
+export interface PickedImportFile {
+  token: string;
+  name: string;
+}
+
+export interface ImportCsvOptions {
+  /** `,` `;` tab or `|`; null lets Rust detect it from the first line. */
+  delimiter: string | null;
+  /** The first record holds the column names. */
+  header: boolean;
+}
+
+export interface ImportSourceColumn {
+  name: string;
+  /** The PostgreSQL type a new table would give this column. */
+  pgType: string;
+  nulls: number;
+}
+
+/** What a picked file holds. Values are text as PostgreSQL reads them; null is NULL. */
+export interface ImportInspection {
+  format: "csv" | "parquet";
+  columns: ImportSourceColumn[];
+  preview: (string | null)[][];
+  rows: number;
+  bytes: number;
+  delimiter: string | null;
+  header: boolean;
+}
+
+export interface ImportPlan {
+  schema: string;
+  table: string;
+  /** Set to create the table first, in the same transaction. */
+  create: { name: string; pgType: string }[] | null;
+  /** `source` is the index of the column in the file. */
+  columns: { source: number; target: string }[];
+  batchRows: number | null;
+}
+
+/** The statements an import runs, exactly as they are sent. */
+export interface ImportSql {
+  create: string | null;
+  copy: string;
+}
+
+export type ImportEvent =
+  | { type: "progress"; rows: number }
+  | { type: "finished"; rows: number; elapsedMs: number }
+  | { type: "failed"; error: ErrorPayload };
+
+/** One column of a Parquet export, as it was written. */
+export interface ParquetExportedColumn {
+  name: string;
+  /** The Arrow type as Arrow prints it: `Int64`, `Decimal128(12, 2)`, `Utf8`. */
+  arrowType: string;
+  /** The column's own type could not hold every value, so the whole column was written as text. */
+  asText: boolean;
+}
+
+export interface ParquetExported {
+  path: string;
+  rows: number;
+  columns: ParquetExportedColumn[];
 }
