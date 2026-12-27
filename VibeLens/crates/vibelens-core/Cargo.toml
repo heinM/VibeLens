@@ -67,7 +67,7 @@ regex = "1.13.2"
 redis = { version = "1.8.5", features = ["tokio-comp", "tokio-rustls-comp", "cluster-async", "connection-manager", "aio", "tls-rustls-insecure"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "charset"] }
 reqwest012 = { version = "0.12", package = "reqwest", default-features = false, features = ["json", "rustls-tls-native-roots"], optional = true }
-russh = "0.66.2"
+russh = "0.67.1"
 rustls = "0.23.49"
 rustls-native-certs = "0.8.5"
 secrecy = "0.10.3"
